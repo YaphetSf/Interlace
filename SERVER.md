@@ -44,15 +44,16 @@ Kodi 获取的 `GET` / `HEAD /api/stream/relay/{token}` 不需要设备密钥，
 
 **为什么需要这个看起来很奇怪的重启：** 这台 T2 MacBook Air 在 Linux 下只要连续开机满 **5 天（432000 秒）** 就会被硬复位。重启前的 journal 里没有关机记录，也没有 kernel panic，pstore 是空的，下次开机 fsck 要修复文件系统日志。2026 年 9 月的记录显示，每次重启前的开机时长都在 431693 到 431984 秒之间，一次都没漏过。
 
-- 这和内核版本无关。别人两台 MacBook Air 分别跑 6.12 和 6.19，也是一样每 5 天被复位（[doemefu/homelab#102](https://github.com/doemefu/homelab/issues/102)），怀疑是 T2/SMC 固件看门狗。t2linux 目前没有修复，升级内核解决不了。
-- 这个复位会在看片时直接断掉，并且每次都是硬断电。
+- 原因（2026-12 查明）：T2 每 432000 秒复位一次内置键盘/触控板的 USB 设备（VHCI port 5），复位不止一次，10 天时还会再来。旧驱动 `apple-bce` 在原子上下文里同步等 bridgeOS 取消 URB，于是跟 T2 失步（`bce-vhci: Possible desync, cmd cancel timed out`），接着 T2 把整机断电。不是 SMC 看门狗：`OSWD`/`NATi` 是 16 位秒数，装不下 5 天；也不是计数器回绕。Boot Camp 下同样有这个事件，只是表现成键盘触控板失灵。来源：[doemefu/homelab#102](https://github.com/doemefu/homelab/issues/102)、[t2linux/kernel#38](https://github.com/t2linux/kernel/issues/38)、[t2linux/T2-Debian-and-Ubuntu-Kernel#241](https://github.com/t2linux/T2-Debian-and-Ubuntu-Kernel/issues/241)。
+- 新驱动 `t2bce`（7.3 内核起替代 `apple-bce`）把这次复位当成一次普通的重新识别处理掉。MacBookPro15,1 上有人用它连过了两次 5 天；MacBook Air 9,1 还没人报告过。interlace 的旧日志里没留下最后几行：journald 默认 5 分钟才落一次盘，最后一条停在复位前一两分钟。
+- 被这个复位断电后，机器停在开机选择界面，要有人在跟前选启动盘才会开机（2026-09 两次都停了好几天）。
 
 **做法：** 每天 04:30 检查一次，开机超过 3.5 天（302400 秒）就执行一次正常的 `systemctl reboot`。这样重启总落在开机后第 4 天的凌晨，永远到不了 5 天的硬复位。重启后，自动登录、Kodi、后端和 aria2 都会自己起来。
 
 - 脚本：`scripts/interlace-uptime-reboot.sh`，安装后在 `/usr/local/bin/`。支持 `DRYRUN=1` 和 `THRESHOLD=` 两个环境变量。
 - 安装：`sudo scripts/install-uptime-reboot.sh`
 - 查看：`systemctl list-timers interlace-uptime-reboot.timer`、`journalctl -t interlace-uptime-reboot`
-- 哪天 T2 的问题修好了：`sudo systemctl disable --now interlace-uptime-reboot.timer`
+- 确认 `t2bce` 能连过 5 天和 10 天两个关口之后，这套定时重启就整个拆掉：`sudo systemctl disable --now interlace-uptime-reboot.timer`，再删掉脚本、安装脚本和这一节。
 
 ## 其它系统改动
 
