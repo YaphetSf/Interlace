@@ -53,6 +53,7 @@ Kodi 获取的 `GET` / `HEAD /api/stream/relay/{token}` 不需要设备密钥，
 - 脚本：`scripts/interlace-uptime-reboot.sh`，安装后在 `/usr/local/bin/`。支持 `DRYRUN=1` 和 `THRESHOLD=` 两个环境变量。
 - 安装：`sudo scripts/install-uptime-reboot.sh`
 - 查看：`systemctl list-timers interlace-uptime-reboot.timer`、`journalctl -t interlace-uptime-reboot`
+- **进行中的实验（2026-12-08 起）**：验证 `t2bce` 能不能连过 5 天和 10 天两个关口。12-08 04:30 手动重启一次，两个关口分别落在 12-13 和 12-18 的 04:30 左右。实验期间两个临时 drop-in：`/etc/systemd/system/interlace-uptime-reboot.service.d/t2bce-test.conf`（`THRESHOLD=950400`，11 天兜底）和 `/etc/systemd/journald.conf.d/t2bce-test.conf`（`SyncIntervalSec=15s`）。看结果：`uptime` 超过 432000 秒就是过了第一关；`journalctl -k -b | grep -i -E "port 5|t2bce|vhci"` 看复位那一刻；如果出现新的一次开机并且上一次没有正常关机，就是没扛住。实验结束删掉这两个 drop-in。
 - 确认 `t2bce` 能连过 5 天和 10 天两个关口之后，这套定时重启就整个拆掉：`sudo systemctl disable --now interlace-uptime-reboot.timer`，再删掉脚本、安装脚本和这一节。
 
 ## 其它系统改动
