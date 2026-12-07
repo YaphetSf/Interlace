@@ -56,6 +56,8 @@ Kodi 获取的 `GET` / `HEAD /api/stream/relay/{token}` 不需要设备密钥，
 
 ## 其它系统改动
 
+- **显示管理器只能是 gdm**：自动登录 `ding` 写在 `/etc/gdm3/custom.conf`，Kodi 跟着 GNOME 会话起来。debconf 的 `shared/default-x-display-manager` 钉在 `gdm3`，机器上不装别的显示管理器。
+  - 起因：2026-05-26 试装过 lightdm，debconf 一直记着它。2026-12-05 unattended-upgrade 升级 gdm3 时，安装脚本按这条记录把 `display-manager.service` 指向了 lightdm；12-07 04:30 定时重启后停在 lightdm 登录界面，Kodi 没起来，也没有任何东西报错。12-07 切回 gdm 并卸掉 lightdm。Incandenza hub 现在会在登记过的端口连续两次检查都不在时推送提醒。
 - **旧的独占 GBM Kodi**（系统服务 `kodi.service`、`scripts/install-display-fix.sh`、`kodi-wait-for-display.sh`、`kodi-display-heal.sh`，以及 udev 规则 `99-kodi-display-hotplug.rules`）：已经停用，现在改用 GNOME 桌面里的 Kodi。`kodi.service` 和 `gdm.service` 互斥，别同时启用。
 - **休眠被禁用**：`sleep` / `suspend` / `hibernate` / `suspend-then-hibernate` 这几个 target 都已 mask。
 - **合盖熄屏**：`lid-monitor.service`（`/usr/local/bin/lid-backlight-monitor.sh`），合盖时把内屏背光关掉。
