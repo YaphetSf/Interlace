@@ -5,9 +5,9 @@ Interlace 既是这个项目，也是跑这个项目的那台机器（主机名 
 ## 硬件与系统
 
 - **MacBook Air 2020 Intel（MacBookAir9,1，带 T2 芯片）**，最后一代 Intel 款。一直插着电源，没有智能插座或定时断电。
-- **必须用 65 W 的笔记本充电器**：之前插的是一个单口手机充电器，上面标着 10 W 和 20 W。插到 m4p 上读出来，它只有 5 V/3 A 和 9 V/2.77 A 两档，最多 25 W（`ioreg -rn AppleSmartBattery` 里的 `AdapterDetails`），m4p 插着它也在掉电。在这之前它一直撑得住，电池停在 97% 不动；2026-10-19 00:15 左右开始供电跟不上，电池以约 1.4 W 一直掉电。那一刻前后没有装软件，没有新服务启动，CPU 负载也一直在 1% 左右。2026-10-19 22:15 电量耗光后关机，内核和 journal 都没留下记录。表现和死机一样：插着它长按电源键也开不了机，换上 65 W 的充电器后马上就能开机充电。要确认是不是这个原因，看 `upower -i /org/freedesktop/UPower/devices/battery_BAT0`：插着电时 `state` 应该是 `charging` 或 `fully-charged`。历史记录在 `/var/lib/upower/history-charge-bq20z451-50.dat`。这个内核没有 applesmc，也没有 typec，读不到 PD 协商出的功率。
-- Ubuntu 26.04 + t2linux 内核（`linux-t2`，来自 AdityaGarg8/t2-ubuntu-repo）。
-- 电视通过 USB-C 转 HDMI 连接，插哪个 USB-C 口决定它在 DRM 里是 **DP-2**（TC1）还是 **DP-3**（TC2），2026-11-01 起在 DP-3。转接头只给 DP 2 lane，最高 3840x2160@30。`HDMI-A-1` 永远是 disconnected，这是正常的。
+- **必须用 65 W 的笔记本充电器**：之前插的是一个单口手机充电器，上面标着 10 W 和 20 W。插到 m4p 上读出来，它只有 5 V/3 A 和 9 V/2.77 A 两档，最多 25 W（`ioreg -rn AppleSmartBattery` 里的 `AdapterDetails`），m4p 插着它也在掉电。在这之前它一直撑得住，电池停在 97% 不动；2026-10-19 00:15 左右开始供电跟不上，电池以约 1.4 W 一直掉电。那一刻前后没有装软件，没有新服务启动，CPU 负载也一直在 1% 左右。2026-10-19 22:15 电量耗光后关机，内核和 journal 都没留下记录。表现和死机一样：插着它长按电源键也开不了机，换上 65 W 的充电器后马上就能开机充电。要确认是不是这个原因，看 `upower -i /org/freedesktop/UPower/devices/battery_macsmc_battery`：插着电时 `state` 应该是 `charging` 或 `fully-charged`。没有 typec，读不到 PD 协商出的功率。
+- Ubuntu 26.04 + t2linux 内核（`linux-t2`，来自 AdityaGarg8/t2-ubuntu-repo），2026-12-07 起是 7.3.8，7.0.10 留在 GRUB 的 Advanced 菜单里备用。从 7.3 起 T2 驱动换了名字：`apple-bce` 拆成 `t2bce_*`（键盘、触控板、内置音频），`applesmc` 换成 `macsmc_*`，电源从 `BAT0`、`ADP1` 变成 `macsmc-battery`、`macsmc-ac`。它们都按 PCI alias 自动加载，`/etc/modules-load.d/` 里不用写。
+- 电视通过 USB-C 转 HDMI 连接，插哪个 USB-C 口决定它在 DRM 里是 **DP-2**（TC1）还是 **DP-3**（TC2），2026-12-07 起在 DP-2。转接头只给 DP 2 lane，最高 3840x2160@30。`HDMI-A-1` 永远是 disconnected，这是正常的。
 - 项目目录：`/home/ding/Interlace`。与 Mac、GitHub 之间用 `npm run sync` 同步（见 `scripts/sync.sh`）。
 
 ## 服务
@@ -64,9 +64,9 @@ Kodi 获取的 `GET` / `HEAD /api/stream/relay/{token}` 不需要设备密钥，
 - **电视固定 4K30**：`~/.config/monitors.xml`（仓库副本 `scripts/monitors.xml`）给 DP-2、DP-3 各写了两份配置（合盖时只有电视；开盖时电视加上关掉的内屏），都是 3840x2160@30、缩放 1。GNOME 只在登录时读这个文件。
   - 起因：2026-11-01 04:30 重启时 DP 链路训练失败（内核报 `Can't reduce link training parameters after failure`，最近 11 次开机里有 5 次）。i915 把链路上限一路降到最低档，并把装不下的模式从列表里删掉，GNOME 只能选 1024x768。这个上限只有物理重插转接头、或往 debugfs 的 `i915_dp_force_link_rate` 写 `auto` 才会恢复；恢复之后 GNOME 也不会自己换回来。
   - `interlace-tv-mode-guard.timer`（`scripts/interlace-tv-mode-guard.py`，装在 `/usr/local/libexec/`）开机 90 秒后起每 2 分钟检查一次。电视不在 monitors.xml 写的模式时，它写 `auto` 解除降速，在 sysfs 里把接口 off 再 detect（单写 detect 不发 hotplug，GNOME 不会重读模式列表），再让 GNOME 切回这个模式。没拉回来的话，下次间隔 4、8、10 分钟。
-  - 安装：`sudo scripts/install-tv-mode-guard.sh`。日志：`journalctl -t interlace-tv-mode-guard`。模拟一次降速：往 `/sys/kernel/debug/dri/1/DP-3/i915_dp_force_link_training_failure` 写 `2`，再让 GNOME 换一次分辨率。
+  - 安装：`sudo scripts/install-tv-mode-guard.sh`。日志：`journalctl -t interlace-tv-mode-guard`。模拟一次降速：往 `/sys/kernel/debug/dri/1/<DP-n>/i915_dp_force_link_training_failure` 写 `2`，再让 GNOME 换一次分辨率。
   - 要换分辨率就改 monitors.xml 里的每一份配置，否则守护会改回去。用 D-Bus 的 persistent 方式改会弹确认框，没人点的话 20 秒后就退回去。
-- **内置喇叭**：`alsa_output.pci-0000_74_00.3.Speakers` 已取消静音、音量 100%，WirePlumber 会记住。Bourne 用它播报布防状态；Kodi 走 HDMI，互不干扰。
+- **内置喇叭**：`alsa_output.pci-0000_74_00.3.HiFi__Speaker__sink` 已取消静音、音量 100%，WirePlumber 按节点名记住。7.3 内核和 `apple-t2-audio-config` 0.5 之前它叫 `alsa_output.pci-0000_74_00.3.Speakers`；节点名变了，Bourne 配置里的 `[speech].sink` 要跟着改，不然 `pw-play` 会退回默认 sink（电视）。Bourne 用它播报布防状态；Kodi 走 HDMI，互不干扰。
 - **T2 Wi-Fi 自愈**：`t2-wifi-selfheal.service`、`t2-wifi-selfheal-resume.service`（`/usr/local/sbin/t2-wifi-selfheal.sh`），用来修复 brcmfmac 网卡掉线。
 - **avahi 只走 IPv4**：`/etc/avahi/avahi-daemon.conf` 里 `use-ipv6=no`、`publish-aaaa-on-ipv4=no`，`Interlace.local` 只解析到 `192.168.1.103`。
   - 起因：2026-11-13 22:15:45，网卡上的 IPv6 地址被撤掉又加回的同一秒，avahi 报 `Host name conflict, retrying with Interlace-2`，主机名变成 `Interlace-2.local`。局域网里没有第二台叫 Interlace 的机器；Bourne 的 HomeKit 广播用的是自己的主机名。Samba 广播的 `INTERLACE._smb._tcp` 仍指向 `Interlace.local`，iPad 上的 Infuse 从那以后连不上（`failed to open input stream`），服务本身都正常，直到 2026-11-16 重启 avahi。
@@ -81,4 +81,4 @@ Kodi 获取的 `GET` / `HEAD /api/stream/relay/{token}` 不需要设备密钥，
 3. `loginctl list-sessions`：seat0 上应该有 `ding` 的会话。只有 `gdm-greeter` 的话，说明卡在登录界面了，要检查自动登录。
 4. `systemctl --user status interlace-kodi-desktop`
 5. 上面都正常，再去看 `/sys/class/drm/card1-DP-*/status` 和 `~/.kodi/temp/kodi.log`。
-6. 有画面但分辨率低：`journalctl -t interlace-tv-mode-guard` 看守护有没有动作、拉没拉回来；`journalctl -k -b | grep "link training"`；`sudo cat /sys/kernel/debug/dri/1/DP-3/i915_dp_force_link_rate`，带 `*` 的是当前链路速率。见“电视固定 4K30”。
+6. 有画面但分辨率低：`journalctl -t interlace-tv-mode-guard` 看守护有没有动作、拉没拉回来；`journalctl -k -b | grep "link training"`；`sudo cat /sys/kernel/debug/dri/1/<DP-n>/i915_dp_force_link_rate`，带 `*` 的是当前链路速率。见“电视固定 4K30”。
