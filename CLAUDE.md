@@ -8,6 +8,6 @@ Kodi 使用的 `GET` / `HEAD /api/stream/relay/{token}` 不需要密钥，但只
 
 检查：`cd backend && uv run python -m pytest tests`，以及 `uv run ruff check .`。
 
-服务器（硬件、服务、系统改动、定时重启的原因、黑屏排查）全部记录在 SERVER.md。改动服务器上的系统配置后，同步更新那份文档。
+服务器（硬件、服务、系统改动、黑屏排查）全部记录在 SERVER.md。改动服务器上的系统配置后，同步更新那份文档。
 
 @SERVER.md

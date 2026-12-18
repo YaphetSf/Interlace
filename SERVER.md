@@ -7,6 +7,7 @@ Interlace 既是这个项目，也是跑这个项目的那台机器（主机名 
 - **MacBook Air 2020 Intel（MacBookAir9,1，带 T2 芯片）**，最后一代 Intel 款。一直插着电源，没有智能插座或定时断电。
 - **必须用 65 W 的笔记本充电器**：之前插的是一个单口手机充电器，上面标着 10 W 和 20 W。插到 m4p 上读出来，它只有 5 V/3 A 和 9 V/2.77 A 两档，最多 25 W（`ioreg -rn AppleSmartBattery` 里的 `AdapterDetails`），m4p 插着它也在掉电。在这之前它一直撑得住，电池停在 97% 不动；2026-10-19 00:15 左右开始供电跟不上，电池以约 1.4 W 一直掉电。那一刻前后没有装软件，没有新服务启动，CPU 负载也一直在 1% 左右。2026-10-19 22:15 电量耗光后关机，内核和 journal 都没留下记录。表现和死机一样：插着它长按电源键也开不了机，换上 65 W 的充电器后马上就能开机充电。要确认是不是这个原因，看 `upower -i /org/freedesktop/UPower/devices/battery_macsmc_battery`：插着电时 `state` 应该是 `charging` 或 `fully-charged`。没有 typec，读不到 PD 协商出的功率。
 - Ubuntu 26.04 + t2linux 内核（`linux-t2`，来自 AdityaGarg8/t2-ubuntu-repo），2026-12-07 起是 7.3.8，7.0.10 留在 GRUB 的 Advanced 菜单里备用。从 7.3 起 T2 驱动换了名字：`apple-bce` 拆成 `t2bce_*`（键盘、触控板、内置音频），`applesmc` 换成 `macsmc_*`，电源从 `BAT0`、`ADP1` 变成 `macsmc-battery`、`macsmc-ac`。它们都按 PCI alias 自动加载，`/etc/modules-load.d/` 里不用写。
+- **T2 每 5 天复位一次键盘口**：每 432000 秒复位一次内置键盘/触控板的 USB 设备（VHCI port 5）。7.0 内核的 `apple-bce` 会因此跟 T2 失步，T2 随即把整机断电，机器停在开机选择界面，等人选启动盘（2026-09 两次都停了好几天）。`t2bce` 把它当成一次重新识别：2026-12-08 04:30 起连续开机 10 天，12-13 和 12-18 的 04:30:35 两次复位都只是 `usb 5-5` 重新枚举。所以 12-18 起不再定时重启。退回 7.0.10 的话断电会回来，当时每 3.5 天重启一次的脚本在提交 `73ef8f8` 里。来源：[t2linux/kernel#38](https://github.com/t2linux/kernel/issues/38)、[doemefu/homelab#102](https://github.com/doemefu/homelab/issues/102)。
 - 电视通过 USB-C 转 HDMI 连接，插哪个 USB-C 口决定它在 DRM 里是 **DP-2**（TC1）还是 **DP-3**（TC2），2026-12-07 起在 DP-2。转接头只给 DP 2 lane，最高 3840x2160@30。`HDMI-A-1` 永远是 disconnected，这是正常的。
 - 项目目录：`/home/ding/Interlace`。与 Mac、GitHub 之间用 `npm run sync` 同步（见 `scripts/sync.sh`）。
 
@@ -18,7 +19,6 @@ Interlace 既是这个项目，也是跑这个项目的那台机器（主机名 
 | `aria2.service` | 用户服务 | 下载 |
 | `interlace-kodi-desktop.service` | 用户服务，挂在 `graphical-session.target` 上 | Kodi（Wayland，全屏在电视上），Web/JSON-RPC 在 :8080 |
 | GDM 自动登录 `ding` | `/etc/gdm3/custom.conf` | 开机后自动进 GNOME，Kodi 才会跟着启动 |
-| `interlace-uptime-reboot.timer` | 系统服务 | 见下文“定时重启” |
 | `interlace-local-rescue.service` | 系统服务 | 本机按 Ctrl+Alt+K 显示/隐藏 Kodi，断网时也能用 |
 | `interlace-tv-mode-guard.timer` | 系统服务 | 电视掉出 4K30 时自动拉回，见下文“电视固定 4K30” |
 
@@ -39,22 +39,6 @@ Kodi 获取的 `GET` / `HEAD /api/stream/relay/{token}` 不需要设备密钥，
 - **TMDB**：`TMDB_TOKEN`（TMDB API Read Access Token）在 `~/Interlace/.env`；没有它片库照样返回解析出的名字，只是没有图。`TMDB_LANGUAGE` 默认 `en-US`。客户端从不直连 TMDB。
 - **ffprobe**：后端用的是 `backend/.runtime/ffmpeg/usr/bin/` 里的 ffprobe，`LD_LIBRARY_PATH` 由后端自己设到那个 runtime 的库；探测在后台跑，同时两个，按路径、大小和 mtime 缓存。
 - **部署后端改动**：在 interlace 的 `~/Interlace` 里 `git pull --ff-only`，然后 `systemctl --user restart interlace.service`；改动碰到 `library.db` 的 schema 时，先备份它。
-
-## 定时重启（`interlace-uptime-reboot`）
-
-**为什么需要这个看起来很奇怪的重启：** 这台 T2 MacBook Air 在 Linux 下只要连续开机满 **5 天（432000 秒）** 就会被硬复位。重启前的 journal 里没有关机记录，也没有 kernel panic，pstore 是空的，下次开机 fsck 要修复文件系统日志。2026 年 9 月的记录显示，每次重启前的开机时长都在 431693 到 431984 秒之间，一次都没漏过。
-
-- 原因（2026-12 查明）：T2 每 432000 秒复位一次内置键盘/触控板的 USB 设备（VHCI port 5），复位不止一次，10 天时还会再来。旧驱动 `apple-bce` 在原子上下文里同步等 bridgeOS 取消 URB，于是跟 T2 失步（`bce-vhci: Possible desync, cmd cancel timed out`），接着 T2 把整机断电。不是 SMC 看门狗：`OSWD`/`NATi` 是 16 位秒数，装不下 5 天；也不是计数器回绕。Boot Camp 下同样有这个事件，只是表现成键盘触控板失灵。来源：[doemefu/homelab#102](https://github.com/doemefu/homelab/issues/102)、[t2linux/kernel#38](https://github.com/t2linux/kernel/issues/38)、[t2linux/T2-Debian-and-Ubuntu-Kernel#241](https://github.com/t2linux/T2-Debian-and-Ubuntu-Kernel/issues/241)。
-- 新驱动 `t2bce`（7.3 内核起替代 `apple-bce`）把这次复位当成一次普通的重新识别处理掉。MacBookPro15,1 上有人用它连过了两次 5 天；MacBook Air 9,1 还没人报告过。interlace 的旧日志里没留下最后几行：journald 默认 5 分钟才落一次盘，最后一条停在复位前一两分钟。
-- 被这个复位断电后，机器停在开机选择界面，要有人在跟前选启动盘才会开机（2026-09 两次都停了好几天）。
-
-**做法：** 每天 04:30 检查一次，开机超过 3.5 天（302400 秒）就执行一次正常的 `systemctl reboot`。这样重启总落在开机后第 4 天的凌晨，永远到不了 5 天的硬复位。重启后，自动登录、Kodi、后端和 aria2 都会自己起来。
-
-- 脚本：`scripts/interlace-uptime-reboot.sh`，安装后在 `/usr/local/bin/`。支持 `DRYRUN=1` 和 `THRESHOLD=` 两个环境变量。
-- 安装：`sudo scripts/install-uptime-reboot.sh`
-- 查看：`systemctl list-timers interlace-uptime-reboot.timer`、`journalctl -t interlace-uptime-reboot`
-- **进行中的实验（2026-12-08 起）**：验证 `t2bce` 能不能连过 5 天和 10 天两个关口。12-08 04:30 手动重启一次，两个关口分别落在 12-13 和 12-18 的 04:30 左右。实验期间两个临时 drop-in：`/etc/systemd/system/interlace-uptime-reboot.service.d/t2bce-test.conf`（`THRESHOLD=950400`，11 天兜底）和 `/etc/systemd/journald.conf.d/t2bce-test.conf`（`SyncIntervalSec=15s`）。看结果：`uptime` 超过 432000 秒就是过了第一关；`journalctl -k -b | grep -i -E "port 5|t2bce|vhci"` 看复位那一刻；如果出现新的一次开机并且上一次没有正常关机，就是没扛住。实验结束删掉这两个 drop-in。
-- 确认 `t2bce` 能连过 5 天和 10 天两个关口之后，这套定时重启就整个拆掉：`sudo systemctl disable --now interlace-uptime-reboot.timer`，再删掉脚本、安装脚本和这一节。
 
 ## 其它系统改动
 
