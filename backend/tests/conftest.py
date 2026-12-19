@@ -15,10 +15,13 @@ DEVICE_KEY = secrets.token_urlsafe(20)
 
 
 def write_registry(path, devices):
+    """Each device is (key, name, admin) or (key, name, admin, services); one that is not an admin's and
+    names no services is granted Interlace's."""
     previous_mtime = path.stat().st_mtime_ns if path.exists() else 0
     path.write_text("\n".join(
         f'[[device]]\nname = {json.dumps(name)}\nsha256 = "{hashlib.sha256(key.encode()).hexdigest()}"\nadmin = {str(admin).lower()}\n'
-        for key, name, admin in devices
+        + (f'services = {json.dumps(list(services[0] if services else ("media",)))}\n' if not admin else "")
+        for key, name, admin, *services in devices
     ))
     mtime = max(path.stat().st_mtime_ns, previous_mtime + 1)
     os.utime(path, ns=(mtime, mtime))

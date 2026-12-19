@@ -84,7 +84,28 @@ def test_dependency_returns_the_registered_identity(device_registry, admin):
     response = TestClient(identity_app).get("/", headers={"Authorization": f"bearer {DEVICE_KEY}"})
 
     assert response.status_code == 200
-    assert response.json() == {"name": "named phone", "admin": admin}
+    assert response.json() == {"name": "named phone", "admin": admin, "services": [] if admin else ["media"]}
+
+
+@pytest.mark.parametrize("path", ["/api/status", "/api/health"])
+@pytest.mark.parametrize("services", [(), ("home",), ("home", "read", "cards", "chat")])
+def test_a_known_key_without_the_media_service_is_refused_with_403(client, device_registry, path, services):
+    assert client.get(path).status_code == 200
+    write_registry(device_registry.path, [(DEVICE_KEY, "test phone", False, services)])
+
+    response = client.get(path)
+
+    assert response.status_code == 403
+    assert response.json() == {"detail": "service not granted"}
+    write_registry(device_registry.path, [(DEVICE_KEY, "test phone", False, (*services, "media"))])
+    assert client.get(path).status_code == 200
+
+
+@pytest.mark.parametrize("services", ['"media"', '["media", "media"]', '["Media"]', "[1]"])
+def test_a_malformed_service_list_refuses_every_key(client, device_registry, services):
+    device_registry.path.write_text(device_registry.path.read_text().replace('services = ["media"]', f"services = {services}"))
+
+    assert client.get("/api/status").status_code == 401
 
 
 def test_registry_is_read_at_initialization(device_registry, monkeypatch):
@@ -93,7 +114,7 @@ def test_registry_is_read_at_initialization(device_registry, monkeypatch):
 
     monkeypatch.setattr("auth.tomllib.load", unexpected_load)
 
-    assert device_registry.verify(DEVICE_KEY) == Device(name="test phone", admin=False)
+    assert device_registry.verify(DEVICE_KEY) == Device(name="test phone", admin=False, services=frozenset({"media"}))
 
 
 @pytest.mark.parametrize("content", [None, "invalid toml", "device = 1", '[[device]]\nname = "broken"'])
@@ -112,7 +133,7 @@ def test_a_missing_registry_can_be_created_later(tmp_path):
     assert registry.verify(DEVICE_KEY) is None
     write_registry(path, [(DEVICE_KEY, "phone", False)])
 
-    assert registry.verify(DEVICE_KEY) == Device(name="phone", admin=False)
+    assert registry.verify(DEVICE_KEY) == Device(name="phone", admin=False, services=frozenset({"media"}))
 
 
 @pytest.mark.parametrize("method", ["GET", "HEAD"])

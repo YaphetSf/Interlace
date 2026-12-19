@@ -1,5 +1,6 @@
 import hashlib
 import os
+import re
 import tomllib
 from dataclasses import dataclass
 from pathlib import Path
@@ -9,11 +10,19 @@ from fastapi import HTTPException, Request
 
 import config
 
+# Interlace's name among the services a device key can be granted (Incandenza docs/devices.md).
+SERVICE = "media"
+
 
 @dataclass(frozen=True)
 class Device:
     name: str
     admin: bool
+    services: frozenset[str] = frozenset()
+
+    @property
+    def granted(self) -> bool:
+        return self.admin or SERVICE in self.services
 
 
 class DeviceRegistry:
@@ -39,6 +48,16 @@ class DeviceRegistry:
                     if not isinstance(entry, dict):
                         raise ValueError("Invalid device entry")
                     name, admin, digest = entry.get("name"), entry.get("admin"), entry.get("sha256")
+                    services = entry.get("services", [])
+                    if (
+                        not isinstance(services, list)
+                        or len(set(map(str, services))) != len(services)
+                        or not all(
+                            isinstance(service, str) and re.fullmatch(r"[a-z][a-z0-9-]{0,31}", service)
+                            for service in services
+                        )
+                    ):
+                        raise ValueError("Invalid device entry")
                     if (
                         not isinstance(name, str)
                         or not name
@@ -48,7 +67,7 @@ class DeviceRegistry:
                         or any(character not in "0123456789abcdef" for character in digest)
                     ):
                         raise ValueError("Invalid device entry")
-                    devices[digest] = Device(name=name, admin=admin)
+                    devices[digest] = Device(name=name, admin=admin, services=frozenset(services))
             except (OSError, ValueError):
                 self._devices = {}
                 self._mtime_ns = None
@@ -69,5 +88,7 @@ def require_device(request: Request) -> Device:
     if scheme.lower() == "bearer" and key:
         device = registry.verify(key)
         if device is not None:
+            if not device.granted:
+                raise HTTPException(status_code=403, detail="service not granted")
             return device
     raise HTTPException(status_code=401, detail="device key required")
