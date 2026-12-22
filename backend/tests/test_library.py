@@ -161,6 +161,7 @@ def test_catalog_without_token(client, catalog_dir, httpx_mock):
             "kind",
             "title",
             "year",
+            "season",
             "overview",
             "tmdbId",
             "poster",
@@ -182,6 +183,7 @@ def test_catalog_without_token(client, catalog_dir, httpx_mock):
         assert title["lockedBy"] is title["access"] is title["watched"] is None and title["together"] is False
         assert title["title"] == expected[title["id"]].title
         assert title["year"] == expected[title["id"]].year
+        assert title["season"] == expected[title["id"]].season
         assert title["kind"] == ("show" if title["id"] in (OFFICE, TWIN_PEAKS) else "movie")
         assert title["poster"] is False and title["backdrop"] is False
         assert title["overview"] is None and title["tmdbId"] is None

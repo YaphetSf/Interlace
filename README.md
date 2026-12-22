@@ -299,6 +299,7 @@ and `sample` videos are left out. Metadata and art come from TMDB when
       "kind": "show",
       "title": "The Office",
       "year": 2005,
+      "season": 2,
       "overview": "A mockumentary on a group of typical office workers.",
       "tmdbId": 2316,
       "poster": true,
@@ -372,6 +373,7 @@ and `sample` videos are left out. Metadata and art come from TMDB when
 | `id` | the entry's name under `DOWNLOAD_DIR` |
 | `kind` | `movie` or `show` |
 | `title`, `year` | TMDB's when matched, else parsed from the name; `year` is null when there is none |
+| `season` (title) | the one season the entry's name says it holds, null otherwise |
 | `overview`, `tmdbId`, `episodeTitle` | null without a TMDB match |
 | `poster`, `backdrop`, `logo` | whether `/api/art` has that image; `logo` is TMDB's English or language-neutral title logo |
 | `runtime` | minutes: a movie's runtime, a show's usual episode length, an episode's own length; null when TMDB has none |

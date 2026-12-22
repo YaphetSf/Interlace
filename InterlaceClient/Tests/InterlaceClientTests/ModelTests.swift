@@ -54,6 +54,7 @@ import Testing
     let episodeName = "The.Office.US.S02E01.1080p.BluRay.x265-RARBG.mkv"
     let episodePath = "/downloads/\(showID)/\(episodeName)"
     #expect(show.id == showID && show.kind == .show && show.title == "The Office")
+    #expect(show.season == 2 && movie.season == nil)
     #expect(show.year == 2005 && show.tmdbId == 2316 && show.matched == .auto)
     #expect(show.overview == "A mockumentary on a group of typical office workers.")
     #expect(show.poster && show.backdrop && show.logo && show.added == 1763251200)

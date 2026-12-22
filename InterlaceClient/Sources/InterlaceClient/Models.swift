@@ -219,6 +219,8 @@ public struct CatalogTitle: Codable, Equatable, Identifiable, Sendable {
     public let kind: CatalogKind
     public let title: String
     public let year: Int?
+    /// The one season a show's entry holds, by its name.
+    public let season: Int?
     public let overview: String?
     public let tmdbId: Int?
     public let poster: Bool

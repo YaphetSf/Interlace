@@ -390,6 +390,7 @@ def _base(title_id: str, kind: str, added: int, files: list[dict]) -> dict:
         "kind": kind,
         "title": parsed.title,
         "year": parsed.year,
+        "season": parsed.season,
         "overview": None,
         "tmdbId": None,
         "poster": False,
