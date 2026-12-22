@@ -1,4 +1,5 @@
 import asyncio
+from pathlib import Path
 
 import httpx
 
@@ -70,13 +71,15 @@ class Kodi:
         # {"item": {"path": <file>}} form treats the file as a directory
         # (GetDirectory error) so nothing plays. The reliable path: load the
         # file's folder into the video playlist, then open it at the file's
-        # position. Siblings stay queued after it (handy for episodes).
+        # position. Siblings stay queued after it (handy for episodes), except
+        # those of a loose file, which are other titles.
         parent = path.rsplit("/", 1)[0] + "/" if "/" in path else path
+        loose = Path(path).parent == config.DOWNLOAD_DIR.resolve()
         base = path.rsplit("/", 1)[-1]
         await self._call("Playlist.Clear", {"playlistid": 1})
         await self._call(
             "Playlist.Add",
-            {"playlistid": 1, "item": {"directory": parent, "media": "video"}},
+            {"playlistid": 1, "item": {"file": path} if loose else {"directory": parent, "media": "video"}},
         )
         listing = await self._call("Playlist.GetItems", {"playlistid": 1, "properties": ["file"]}) or {}
         entries = listing.get("items") or []

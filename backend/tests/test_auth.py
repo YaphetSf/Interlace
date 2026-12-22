@@ -74,7 +74,7 @@ def test_the_marker_header_does_not_authenticate(headerless_client):
 
 @pytest.mark.parametrize("admin", [True, False])
 def test_dependency_returns_the_registered_identity(device_registry, admin):
-    write_registry(device_registry.path, [(DEVICE_KEY, "named phone", admin)])
+    write_registry(device_registry.path, [(DEVICE_KEY, "named phone", admin)], {"named phone": "Ding"})
     identity_app = FastAPI()
 
     @identity_app.get("/")
@@ -84,7 +84,12 @@ def test_dependency_returns_the_registered_identity(device_registry, admin):
     response = TestClient(identity_app).get("/", headers={"Authorization": f"bearer {DEVICE_KEY}"})
 
     assert response.status_code == 200
-    assert response.json() == {"name": "named phone", "admin": admin, "services": [] if admin else ["media"]}
+    assert response.json() == {
+        "name": "named phone",
+        "admin": admin,
+        "services": [] if admin else ["media"],
+        "person": "Ding",
+    }
 
 
 @pytest.mark.parametrize("path", ["/api/status", "/api/health"])
@@ -114,7 +119,7 @@ def test_registry_is_read_at_initialization(device_registry, monkeypatch):
 
     monkeypatch.setattr("auth.tomllib.load", unexpected_load)
 
-    assert device_registry.verify(DEVICE_KEY) == Device(name="test phone", admin=False, services=frozenset({"media"}))
+    assert device_registry.verify(DEVICE_KEY) == Device("test phone", False, frozenset({"media"}), "Ding")
 
 
 @pytest.mark.parametrize("content", [None, "invalid toml", "device = 1", '[[device]]\nname = "broken"'])

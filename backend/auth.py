@@ -16,9 +16,12 @@ SERVICE = "media"
 
 @dataclass(frozen=True)
 class Device:
+    """`name` is also the id its records are kept under; `person` is whose key it is, None for a machine's."""
+
     name: str
     admin: bool
     services: frozenset[str] = frozenset()
+    person: str | None = None
 
     @property
     def granted(self) -> bool:
@@ -48,7 +51,7 @@ class DeviceRegistry:
                     if not isinstance(entry, dict):
                         raise ValueError("Invalid device entry")
                     name, admin, digest = entry.get("name"), entry.get("admin"), entry.get("sha256")
-                    services = entry.get("services", [])
+                    services, person = entry.get("services", []), entry.get("person")
                     if (
                         not isinstance(services, list)
                         or len(set(map(str, services))) != len(services)
@@ -65,9 +68,10 @@ class DeviceRegistry:
                         or not isinstance(digest, str)
                         or len(digest) != 64
                         or any(character not in "0123456789abcdef" for character in digest)
+                        or not (person is None or isinstance(person, str) and person.strip())
                     ):
                         raise ValueError("Invalid device entry")
-                    devices[digest] = Device(name=name, admin=admin, services=frozenset(services))
+                    devices[digest] = Device(name=name, admin=admin, services=frozenset(services), person=person)
             except (OSError, ValueError):
                 self._devices = {}
                 self._mtime_ns = None
@@ -78,6 +82,11 @@ class DeviceRegistry:
     def verify(self, key: str) -> Device | None:
         self.reload()
         return self._devices.get(hashlib.sha256(key.encode()).hexdigest())
+
+    def people(self) -> dict[str, str]:
+        """Who has a DVD shelf: the id and the name of every person granted this service, in registry order."""
+        self.reload()
+        return {device.name: device.person for device in self._devices.values() if device.person and device.granted}
 
 
 registry = DeviceRegistry(config.INCANDENZA_DEVICES)

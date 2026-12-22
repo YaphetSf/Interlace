@@ -14,13 +14,15 @@ PHONE = ("192.168.1.158", 50000)
 DEVICE_KEY = secrets.token_urlsafe(20)
 
 
-def write_registry(path, devices):
+def write_registry(path, devices, people=None):
     """Each device is (key, name, admin) or (key, name, admin, services); one that is not an admin's and
-    names no services is granted Interlace's."""
+    names no services is granted Interlace's. `people` are the display names of those that are a person's."""
+    people = people or {}
     previous_mtime = path.stat().st_mtime_ns if path.exists() else 0
     path.write_text("\n".join(
         f'[[device]]\nname = {json.dumps(name)}\nsha256 = "{hashlib.sha256(key.encode()).hexdigest()}"\nadmin = {str(admin).lower()}\n'
         + (f'services = {json.dumps(list(services[0] if services else ("media",)))}\n' if not admin else "")
+        + (f"person = {json.dumps(people[name])}\n" if name in people else "")
         for key, name, admin, *services in devices
     ))
     mtime = max(path.stat().st_mtime_ns, previous_mtime + 1)
@@ -30,7 +32,7 @@ def write_registry(path, devices):
 @pytest.fixture(autouse=True)
 def device_registry(monkeypatch, tmp_path):
     path = tmp_path / "devices.toml"
-    write_registry(path, [(DEVICE_KEY, "test phone", False)])
+    write_registry(path, [(DEVICE_KEY, "test phone", False)], {"test phone": "Ding"})
     registry = DeviceRegistry(path)
     monkeypatch.setattr("auth.registry", registry)
     return registry

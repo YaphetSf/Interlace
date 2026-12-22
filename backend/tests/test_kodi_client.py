@@ -47,6 +47,21 @@ async def test_play_file(kodi: Kodi, httpx_mock: HTTPXMock):
     ]
 
 
+async def test_a_loose_film_plays_without_the_films_beside_it(kodi: Kodi, tmp_path, monkeypatch):
+    monkeypatch.setattr("config.DOWNLOAD_DIR", tmp_path)
+    film = str(tmp_path.resolve() / "Film.2020.mkv")
+    calls = []
+
+    async def call(method, params=None):
+        calls.append((method, params))
+        return {"items": [{"file": film}]} if method == "Playlist.GetItems" else "OK"
+
+    kodi._call = call
+    await kodi.play_file(film)
+
+    assert calls[1] == ("Playlist.Add", {"playlistid": 1, "item": {"file": film}})
+
+
 async def test_play_stream(kodi: Kodi, httpx_mock: HTTPXMock):
     calls = []
 

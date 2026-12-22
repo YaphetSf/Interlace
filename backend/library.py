@@ -1,4 +1,4 @@
-"""Library titles, cached metadata and shared playback progress."""
+"""Library titles, cached metadata, and what each person has watched of them."""
 
 import asyncio
 import json
@@ -10,7 +10,6 @@ import subprocess
 import threading
 import time
 from concurrent.futures import ThreadPoolExecutor
-from contextlib import contextmanager
 from dataclasses import dataclass
 from pathlib import Path
 
@@ -19,10 +18,12 @@ from starlette.concurrency import run_in_threadpool
 
 import config
 import media
+import shelves
 import tmdb
+from shelves import Access, Shelves
+from store import database
 
 logger = logging.getLogger("interlace.library")
-_schema_lock = threading.Lock()
 _probe_lock = threading.Lock()
 _probe_executor: ThreadPoolExecutor | None = None
 _pending_probes: set[tuple[Path, str]] = set()
@@ -73,6 +74,10 @@ _TMDB_FAILURES = (httpx.HTTPError, ValueError, KeyError, TypeError)
 
 class NotFound(LookupError):
     """The title, or the TMDB entry a manual match names, does not exist."""
+
+
+class Locked(PermissionError):
+    """Another person locked the title."""
 
 
 class TMDBError(RuntimeError):
@@ -128,64 +133,6 @@ def parse_name(name: str) -> ParsedName | None:
     return ParsedName(title, year, season, episode, last_episode) if title else None
 
 
-@contextmanager
-def database(data_dir: Path | None = None):
-    data_dir = data_dir if data_dir is not None else config.DATA_DIR
-    data_dir.mkdir(parents=True, exist_ok=True)
-    connection = sqlite3.connect(data_dir / "library.db", timeout=10)
-    connection.row_factory = sqlite3.Row
-    try:
-        with _schema_lock:
-            connection.executescript("""
-            CREATE TABLE IF NOT EXISTS matches (
-                title_id TEXT PRIMARY KEY, tmdb_id INTEGER, title TEXT, year INTEGER,
-                overview TEXT, poster_path TEXT, backdrop_path TEXT, looked_up REAL NOT NULL, metadata TEXT,
-                manual INTEGER NOT NULL DEFAULT 0
-            );
-            CREATE TABLE IF NOT EXISTS candidates (
-                title_id TEXT, tmdb_id INTEGER, poster_path TEXT, PRIMARY KEY (title_id, tmdb_id)
-            );
-            CREATE TABLE IF NOT EXISTS seasons (
-                tmdb_id INTEGER, season INTEGER, enriched INTEGER NOT NULL DEFAULT 0, PRIMARY KEY (tmdb_id, season)
-            );
-            CREATE TABLE IF NOT EXISTS episodes (
-                tmdb_id INTEGER, season INTEGER, episode INTEGER, title TEXT,
-                overview TEXT, air_date TEXT, runtime INTEGER, still_path TEXT,
-                PRIMARY KEY (tmdb_id, season, episode)
-            );
-            CREATE TABLE IF NOT EXISTS progress (
-                path TEXT PRIMARY KEY, position REAL NOT NULL, duration REAL NOT NULL, updated INTEGER NOT NULL
-            );
-            CREATE TABLE IF NOT EXISTS media (
-                path TEXT PRIMARY KEY, size INTEGER NOT NULL, mtime_ns INTEGER NOT NULL, metadata TEXT
-            );
-            CREATE TABLE IF NOT EXISTS subtitle_choices (
-                path TEXT PRIMARY KEY, title_id TEXT NOT NULL, choice TEXT NOT NULL, updated INTEGER NOT NULL
-            );
-            CREATE TABLE IF NOT EXISTS watched (
-                title_id TEXT PRIMARY KEY, kind TEXT NOT NULL, added INTEGER NOT NULL, watched INTEGER NOT NULL
-            );
-            """)
-            # Null metadata / enriched=0 distinguish old caches from known absent TMDB fields.
-            for table, additions in {
-                "matches": {"metadata": "TEXT", "manual": "INTEGER NOT NULL DEFAULT 0"},
-                "seasons": {"enriched": "INTEGER NOT NULL DEFAULT 0"},
-                "episodes": {"overview": "TEXT", "air_date": "TEXT", "runtime": "INTEGER", "still_path": "TEXT"},
-            }.items():
-                columns = {row["name"] for row in connection.execute(f"PRAGMA table_info({table})")}
-                for name, definition in additions.items():
-                    if name not in columns:
-                        connection.execute(f"ALTER TABLE {table} ADD COLUMN {name} {definition}")
-                        if (table, name) == ("matches", "manual"):
-                            # Crew cached before it carried person ids is refetched with the rest of the details.
-                            connection.execute("UPDATE matches SET metadata = NULL")
-            connection.commit()
-        with connection:
-            yield connection
-    finally:
-        connection.close()
-
-
 def _progress_record(row: sqlite3.Row) -> dict:
     return {
         "path": row["path"],
@@ -196,49 +143,90 @@ def _progress_record(row: sqlite3.Row) -> dict:
     }
 
 
-def get_progress(path: Path) -> dict | None:
-    with database() as db:
-        row = db.execute("SELECT * FROM progress WHERE path = ?", (str(path),)).fetchone()
-    return _progress_record(row) if row else None
-
-
-def save_progress(path: Path, position: float, duration: float) -> dict:
-    with database() as db:
-        # Replacing the row gives every write a fresh rowid to break same-second ties.
-        row = db.execute(
-            "INSERT OR REPLACE INTO progress VALUES (?, ?, ?, ?) RETURNING *",
-            (str(path), position, duration, int(time.time())),
-        ).fetchone()
-    return _progress_record(row)
-
-
-def delete_progress(path: Path) -> None:
-    with database() as db:
-        db.execute("DELETE FROM progress WHERE path = ?", (str(path),))
-
-
 def _title_id(path: Path) -> str:
     return path.relative_to(config.DOWNLOAD_DIR.resolve()).parts[0]
 
 
-def subtitle_choice(path: Path) -> dict:
-    """The file's own subtitle choice, else the latest made for another file of its title."""
+def title_of(file: str | None) -> str | None:
+    """The title a file Kodi names belongs to; None for a stream or a file outside the library."""
+    if not file or not file.startswith("/"):
+        return None
+    path = Path(file).resolve()
+    return _title_id(path) if config.DOWNLOAD_DIR.resolve() in path.parents else None
+
+
+def require_open(person: str, title_id: str) -> None:
+    """Raises unless this person may open the title: NotFound when it is hidden from them, so an answer never
+    tells it from a title that is not there, and Locked when it is locked."""
+    snapshot = shelves.read()
+    if snapshot.hides(person, title_id):
+        raise NotFound("Title not found")
+    if bar := snapshot.bar(person, title_id):
+        raise Locked(f"Locked by {snapshot.people[bar.owner]}")
+
+
+def require_path_open(person: str, path: Path) -> None:
+    """The same for a file under the download directory. A loose film's sidecar is named after it."""
+    title_id = _title_id(path)
+    if path.name == title_id and path.suffix.lower() in SUBTITLE_SUFFIXES:
+        for film in path.parent.iterdir():
+            if film.suffix.lower() in VIDEO_EXT and path.name.startswith(film.stem):
+                require_open(person, film.name)
+    require_open(person, title_id)
+
+
+def get_progress(person: str, path: Path) -> dict | None:
     with database() as db:
-        row = db.execute("SELECT choice FROM subtitle_choices WHERE path = ?", (str(path),)).fetchone()
-        if row is None:
-            row = db.execute(
-                "SELECT choice FROM subtitle_choices WHERE title_id = ? ORDER BY updated DESC, rowid DESC LIMIT 1",
-                (_title_id(path),),
-            ).fetchone()
+        row = db.execute("SELECT * FROM progress WHERE person = ? AND path = ?", (person, str(path))).fetchone()
+    return _progress_record(row) if row else None
+
+
+def save_progress(person: str, path: Path, position: float, duration: float) -> dict:
+    """Stores where a person is in a file, which puts its title on their shelf. A title the house watches
+    together moves everyone along, though never back."""
+    title_id = _title_id(path)
+    shelves.put(person, title_id)
+    record = _write_progress(person, path, position, duration)
+    for other in shelves.read().companions(person, title_id):
+        theirs = get_progress(other, path)
+        if theirs is None or not theirs["finished"] and theirs["position"] < position:
+            _write_progress(other, path, position, duration)
+    return record
+
+
+def _write_progress(person: str, path: Path, position: float, duration: float) -> dict:
+    with database() as db:
+        # Replacing the row gives every write a fresh rowid to break same-second ties.
+        row = db.execute(
+            "INSERT OR REPLACE INTO progress (person, path, position, duration, updated) "
+            "VALUES (?, ?, ?, ?, ?) RETURNING *",
+            (person, str(path), position, duration, int(time.time())),
+        ).fetchone()
+    return _progress_record(row)
+
+
+def delete_progress(person: str, path: Path) -> None:
+    with database() as db:
+        db.execute("DELETE FROM progress WHERE person = ? AND path = ?", (person, str(path)))
+
+
+def subtitle_choice(person: str, path: Path) -> dict:
+    """The person's choice for the file, else their latest for another file of its title."""
+    with database() as db:
+        row = db.execute(
+            "SELECT choice FROM subtitle_choices WHERE person = ? AND title_id = ? "
+            "ORDER BY path = ? DESC, updated DESC, rowid DESC LIMIT 1",
+            (person, _title_id(path), str(path)),
+        ).fetchone()
     return {"path": str(path), "subtitle": json.loads(row["choice"]) if row else None}
 
 
-def save_subtitle_choice(path: Path, choice: dict) -> dict:
+def save_subtitle_choice(person: str, path: Path, choice: dict) -> dict:
     with database() as db:
         # Replacing the row gives every write a fresh rowid to break same-second ties.
         db.execute(
-            "INSERT OR REPLACE INTO subtitle_choices VALUES (?, ?, ?, ?)",
-            (str(path), _title_id(path), json.dumps(choice), int(time.time())),
+            "INSERT OR REPLACE INTO subtitle_choices (person, path, title_id, choice, updated) VALUES (?, ?, ?, ?, ?)",
+            (person, str(path), _title_id(path), json.dumps(choice), int(time.time())),
         )
     return {"path": str(path), "subtitle": choice}
 
@@ -323,7 +311,7 @@ def _video(path: Path, root: Path) -> bool:
     )
 
 
-def _file(path: Path, root: Path, progress: dict, media_cache: dict) -> dict:
+def _file(path: Path, root: Path, media_cache: dict) -> dict:
     parsed = parse_name(path.name)
     subtitles = [
         {
@@ -340,7 +328,6 @@ def _file(path: Path, root: Path, progress: dict, media_cache: dict) -> dict:
     name = path.name
     path = path.resolve()
     stat = path.stat()
-    record = progress.get(str(path))
     cached = media_cache.get(str(path))
     metadata = None
     if cached and (cached["size"], cached["mtime_ns"]) == (stat.st_size, stat.st_mtime_ns):
@@ -361,7 +348,7 @@ def _file(path: Path, root: Path, progress: dict, media_cache: dict) -> dict:
         "still": False,
         "media": metadata,
         "subtitles": subtitles,
-        "progress": {key: value for key, value in record.items() if key != "path"} if record else None,
+        "progress": None,
     }
 
 
@@ -382,22 +369,21 @@ def _entry(title_id: str) -> tuple[Path, list[Path]] | None:
     return (entry, videos) if videos else None
 
 
-def _file_state() -> tuple[dict, dict]:
+def _media_cache() -> dict[str, dict]:
     with database() as db:
-        progress = {row["path"]: _progress_record(row) for row in db.execute("SELECT * FROM progress")}
-        media_cache = {row["path"]: dict(row) for row in db.execute("SELECT * FROM media")}
-    return progress, media_cache
+        return {row["path"]: dict(row) for row in db.execute("SELECT * FROM media")}
 
 
-def _watched_at(kind: str, files: list[dict]) -> int | None:
-    """When the title was watched: the latest finish once every movie file or episode is finished."""
-    counted = [file for file in files if kind == "movie" or file["episode"] is not None]
-    if not counted or not all(file["progress"] and file["progress"]["finished"] for file in counted):
-        return None
-    return max(file["progress"]["updated"] for file in counted)
+def _all_progress() -> dict[str, dict[str, dict]]:
+    """Person -> path -> their record, with the order it was written in to break same-second ties."""
+    progress: dict[str, dict[str, dict]] = {}
+    with database() as db:
+        for row in db.execute("SELECT rowid, * FROM progress"):
+            progress.setdefault(row["person"], {})[row["path"]] = _progress_record(row) | {"order": row["rowid"]}
+    return progress
 
 
-def _base(title_id: str, kind: str, added: int, watched: int | None, files: list[dict]) -> dict:
+def _base(title_id: str, kind: str, added: int, files: list[dict]) -> dict:
     parsed = parse_name(title_id)
     return {
         "id": title_id,
@@ -416,13 +402,12 @@ def _base(title_id: str, kind: str, added: int, watched: int | None, files: list
         "matched": None,
         "cast": [],
         "added": added,
-        "watched": watched,
         "files": files,
     }
 
 
-def _title(entry: Path, videos: list[Path], progress: dict, media_cache: dict) -> dict:
-    files = [_file(path, entry.parent, progress, media_cache) for path in videos]
+def _title(entry: Path, videos: list[Path], media_cache: dict) -> dict:
+    files = [_file(path, entry.parent, media_cache) for path in videos]
     kind = "show" if any(file["episode"] is not None for file in files) else "movie"
     files.sort(
         key=lambda file: (
@@ -437,88 +422,212 @@ def _title(entry: Path, videos: list[Path], progress: dict, media_cache: dict) -
             else (file["name"], file["path"])
         )
     )
-    return _base(entry.name, kind, int(entry.stat().st_mtime), _watched_at(kind, files), files)
+    return _base(entry.name, kind, int(entry.stat().st_mtime), files)
 
 
 def scan() -> list[dict]:
+    """The titles on disk, newest first."""
     root = config.DOWNLOAD_DIR.resolve()
     if not root.is_dir():
         return []
-    progress, media_cache = _file_state()
-    titles = [
-        _title(entry, videos, progress, media_cache)
-        for entry in sorted(root.iterdir())
-        if (videos := _videos(entry, root))
-    ]
+    media_cache = _media_cache()
+    titles = [_title(entry, videos, media_cache) for entry in sorted(root.iterdir()) if (videos := _videos(entry, root))]
     titles.sort(key=lambda title: (-title["added"], title["id"]))
     return titles
 
 
-def scan_title(title_id: str) -> dict | None:
+def scan_title(title_id: str) -> dict:
     found = _entry(title_id)
-    return _title(*found, *_file_state()) if found else None
+    if found is None:
+        raise NotFound("Title not found")
+    return _title(*found, _media_cache())
 
 
-def _shelved(row: sqlite3.Row) -> dict:
-    return _base(row["title_id"], row["kind"], int(row["added"]), int(row["watched"]), [])
+def _gone(row: sqlite3.Row) -> dict:
+    """A title someone finished whose files are gone."""
+    return _base(row["title_id"], row["kind"], int(row["added"]), [])
 
 
-def shelved_titles(on_disk: set[str]) -> list[dict]:
-    """Watched titles whose files are gone; a title back on disk is listed from there instead."""
-    with database() as db:
-        rows = db.execute("SELECT * FROM watched").fetchall()
-    return [_shelved(row) for row in rows if row["title_id"] not in on_disk]
-
-
-def _shelved_title(title_id: str) -> dict | None:
+def _gone_title(title_id: str) -> dict | None:
     with database() as db:
         row = db.execute("SELECT * FROM watched WHERE title_id = ?", (title_id,)).fetchone()
-    return _shelved(row) if row else None
+    return _gone(row) if row else None
 
 
-def known_title(title_id: str) -> dict | None:
-    """The title on disk, else on the Watched shelf."""
-    return scan_title(title_id) or _shelved_title(title_id)
+def known_title(title_id: str) -> dict:
+    """The title on disk, else on a Watched shelf."""
+    gone = _gone_title(title_id) if _entry(title_id) is None else None
+    return gone or scan_title(title_id)
 
 
-def mark_watched(title_id: str) -> None:
-    """Finishes every unfinished file of a title on disk, at its known duration."""
+def _watched_at(title: dict, progress: dict) -> int | None:
+    """When a title was watched: the latest finish once every movie file or episode is finished."""
+    counted = [
+        progress.get(file["path"]) for file in title["files"] if title["kind"] == "movie" or file["episode"] is not None
+    ]
+    if not counted or not all(record and record["finished"] for record in counted):
+        return None
+    return max(record["updated"] for record in counted)
+
+
+def _last_played(title: dict, progress: dict) -> tuple[int, dict] | None:
+    """The file of a title played last, by its place in the title, with its record."""
+    played = [(index, progress[file["path"]]) for index, file in enumerate(title["files"]) if file["path"] in progress]
+    return max(played, key=lambda play: (play[1]["updated"], play[1]["order"]), default=None)
+
+
+def _resume(title: dict, progress: dict) -> str | None:
+    """The file to go on with: the one played last if unfinished, else a show's next one."""
+    index, record = _last_played(title, progress)
+    if not record["finished"]:
+        return title["files"][index]["path"]
+    if title["kind"] != "show" or index + 1 >= len(title["files"]):
+        return None
+    return title["files"][index + 1]["path"]
+
+
+def _standing(title: dict, progress: dict, added: int) -> tuple[str, tuple[int, int]]:
+    """Where a DVD stands on a shelf, and since when: watched, being watched, or wanted."""
+    watched = _watched_at(title, progress)
+    if watched is not None:
+        return "watched", (watched, 0)
+    if played := _last_played(title, progress):
+        return "watching", (played[1]["updated"], played[1]["order"])
+    return "want", (added, 0)
+
+
+def _shelf(person: str, viewer: str, snapshot: Shelves, titles: dict, progress: dict, gone: dict) -> dict:
+    """A person's shelf as the viewer sees it: title ids by where each stands, latest first."""
+    standing: dict[str, list] = {"want": [], "watching": [], "watched": []}
+    for title_id, (added, _) in snapshot.rows.get(person, {}).items():
+        title = titles.get(title_id)
+        if title is None or person != viewer and snapshot.access(person, title_id) == "hidden":
+            continue
+        if title["files"]:
+            state, since = _standing(title, progress, added)
+        elif title_id in gone:
+            state, since = "watched", (int(gone[title_id]["watched"]), 0)
+        else:
+            continue
+        standing[state].append((since, title_id))
+    return {
+        "person": {"id": person, "name": snapshot.people[person]},
+        "access": snapshot.shelf_access(person),
+    } | {
+        state: [title_id for since, title_id in sorted(entries, key=lambda entry: (-entry[0][0], -entry[0][1], entry[1]))]
+        for state, entries in standing.items()
+    }
+
+
+def _view(viewer: str) -> dict:
+    """The catalog as one person sees it, before TMDB's part. What another person hid from them is nowhere in it."""
+    snapshot = shelves.read()
+    progress = _all_progress()
+    own = progress.get(viewer, {})
+    titles = {title["id"]: title for title in scan()}
+    library = list(titles)
+    gone: dict[str, dict[str, sqlite3.Row]] = {}
+    with database() as db:
+        for row in db.execute("SELECT * FROM watched"):
+            if row["person"] in snapshot.people and snapshot.has(row["person"], row["title_id"]):
+                gone.setdefault(row["person"], {})[row["title_id"]] = row
+                titles.setdefault(row["title_id"], _gone(row))
+    for title_id, title in list(titles.items()):
+        if snapshot.hides(viewer, title_id):
+            del titles[title_id]
+            continue
+        bar = snapshot.bar(viewer, title_id)
+        finished = gone.get(viewer, {}).get(title_id)
+        title["lockedBy"] = bar.owner if bar else None
+        title["access"] = snapshot.rows[viewer][title_id][1] if snapshot.has(viewer, title_id) else None
+        title["together"] = snapshot.shares(viewer, title_id)
+        title["watched"] = _watched_at(title, own) if title["files"] else finished and int(finished["watched"])
+        for file in title["files"]:
+            if record := own.get(file["path"]):
+                file["progress"] = {key: record[key] for key in ("position", "duration", "finished", "updated")}
+    listed = [
+        _shelf(person, viewer, snapshot, titles, progress.get(person, {}), gone.get(person, {}))
+        for person in sorted(snapshot.people, key=lambda person: person != viewer)
+        if person == viewer or snapshot.shelf_access(person) != "hidden"
+    ]
+    watching = listed[0]["watching"] if viewer in snapshot.people else []
+    return {
+        "titles": list(titles.values()),
+        "library": [title_id for title_id in library if title_id in titles],
+        "shelves": listed,
+        "continue": [
+            {"titleId": title_id, "path": path}
+            for title_id in watching
+            if titles[title_id]["files"] and (path := _resume(titles[title_id], own))
+        ],
+    }
+
+
+def _shut(title: dict) -> None:
+    """Leaves of a locked title only what shows that it is there."""
+    title.update(
+        overview=None, backdrop=False, logo=False, runtime=None, certification=None, genres=[], crew=[], cast=[], files=[]
+    )
+
+
+def put_on_shelf(person: str, title_id: str) -> None:
+    scan_title(title_id)
+    shelves.put(person, title_id)
+
+
+def set_access(person: str, title_id: str | None, access: Access) -> None:
+    """Locks, hides or opens a DVD on this person's own shelf, or the whole shelf for None."""
+    if title_id is not None and not shelves.read().has(person, title_id):
+        raise NotFound("Not on your shelf")
+    shelves.set_access(person, title_id, access)
+
+
+def set_together(title_id: str, together: bool) -> None:
+    scan_title(title_id)
+    shelves.set_together(title_id, together)
+
+
+def mark_watched(person: str, title_id: str) -> None:
+    """Finishes every file of a title on disk this person has not finished, at its known duration."""
     title = scan_title(title_id)
-    if title is None:
-        raise NotFound("Title not found")
     for file in title["files"]:
-        progress = file["progress"]
+        progress = get_progress(person, Path(file["path"]))
         if progress and progress["finished"]:
             continue
         duration = (progress and progress["duration"]) or (file["media"] and file["media"]["duration"]) or 1.0
-        save_progress(Path(file["path"]), duration, duration)
+        save_progress(person, Path(file["path"]), duration, duration)
 
 
-def mark_unwatched(title_id: str) -> None:
-    """Clears the progress of every file of a title on disk."""
+def mark_unwatched(person: str, title_id: str) -> None:
+    """Clears this person's progress in every file of a title on disk."""
     title = scan_title(title_id)
-    if title is None:
-        raise NotFound("Title not found")
     with database() as db:
-        db.executemany("DELETE FROM progress WHERE path = ?", [(file["path"],) for file in title["files"]])
+        db.executemany(
+            "DELETE FROM progress WHERE person = ? AND path = ?", [(person, file["path"]) for file in title["files"]]
+        )
 
 
 def delete_title(title_id: str) -> None:
     """Deletes a title's entry under the download directory, a loose file with its sidecars.
 
-    A watched title stays on the Watched shelf; an unwatched one is gone.
+    It stays on the shelf of everyone who had finished it, and leaves the others'.
     """
     found = _entry(title_id)
     if found is None:
         raise NotFound("Title not found")
     entry = found[0]
-    title = _title(*found, *_file_state())
-    if title["watched"] is not None:
-        with database() as db:
-            db.execute(
-                "INSERT OR REPLACE INTO watched VALUES (?, ?, ?, ?)",
-                (title["id"], title["kind"], title["added"], title["watched"]),
-            )
+    title = _title(*found, _media_cache())
+    snapshot = shelves.read()
+    progress = _all_progress()
+    finished = [
+        (person, title["id"], title["kind"], title["added"], watched)
+        for person in snapshot.rows
+        if snapshot.has(person, title_id) and (watched := _watched_at(title, progress.get(person, {}))) is not None
+    ]
+    with database() as db:
+        db.executemany(
+            "INSERT OR REPLACE INTO watched (person, title_id, kind, added, watched) VALUES (?, ?, ?, ?, ?)", finished
+        )
     if entry.is_dir() and not entry.is_symlink():
         shutil.rmtree(entry)
     else:
@@ -530,6 +639,11 @@ def delete_title(title_id: str) -> None:
     with database() as db:
         for table in ("progress", "media", "subtitle_choices"):
             db.executemany(f"DELETE FROM {table} WHERE path = ?", paths)
+        db.execute("DELETE FROM together WHERE title_id = ?", (title_id,))
+        db.execute(
+            "DELETE FROM shelf WHERE title_id = ? AND person NOT IN (SELECT person FROM watched WHERE title_id = ?)",
+            (title_id, title_id),
+        )
     logger.info("Deleted %s, freeing %d bytes", title_id, sum(file["size"] for file in title["files"]))
 
 
@@ -712,60 +826,26 @@ async def _cache_art(client: httpx.AsyncClient, title_id: str, kind: str, source
     return tmdb.art_path(title_id, kind, **identity).is_file()
 
 
-def continue_watching(titles: list[dict]) -> list[dict]:
-    if not titles:
-        return []
-    with database() as db:
-        write_order = {row["path"]: row["rowid"] for row in db.execute("SELECT path, rowid FROM progress")}
-    candidates = []
-    for title in titles:
-        played = [(index, file) for index, file in enumerate(title["files"]) if file["progress"]]
-        if not played:
-            continue
-        index, last = max(
-            played,
-            key=lambda pair: (
-                pair[1]["progress"]["updated"],
-                write_order.get(pair[1]["path"], 0),
-            ),
-        )
-        target = last
-        if last["progress"]["finished"]:
-            if title["kind"] != "show" or index + 1 >= len(title["files"]):
-                continue
-            target = title["files"][index + 1]
-        candidates.append(
-            (
-                last["progress"]["updated"],
-                write_order.get(last["path"], 0),
-                {"titleId": title["id"], "path": target["path"]},
-            )
-        )
-    candidates.sort(key=lambda candidate: (-candidate[0], -candidate[1], candidate[2]["titleId"]))
-    return [candidate[2] for candidate in candidates]
-
-
 def _title_lock(title_id: str) -> asyncio.Lock:
     return _title_locks.setdefault(title_id, asyncio.Lock())
 
 
-async def catalog() -> dict:
-    """The unwatched titles on disk and their Continue entries, and every watched title, latest first."""
-    titles = await run_in_threadpool(scan)
-    shelved = await run_in_threadpool(shelved_titles, {title["id"] for title in titles})
-    if config.TMDB_TOKEN and (titles or shelved):
+async def catalog(person: str) -> dict:
+    """The titles this person may see, the library on disk, both shelves and what they are in the middle of."""
+    view = await run_in_threadpool(_view, person)
+    if config.TMDB_TOKEN and view["titles"]:
         async with tmdb.client() as client:
-            for title in titles + shelved:
+            for title in view["titles"]:
                 async with _title_lock(title["id"]):
                     await _enrich(title, client)
-    unwatched = [title for title in titles if title["watched"] is None]
-    watched = [title for title in titles if title["watched"] is not None] + shelved
-    watched.sort(key=lambda title: (-title["watched"], title["id"]))
-    return {"titles": unwatched, "continue": continue_watching(unwatched), "watched": watched}
+    for title in view["titles"]:
+        if title["lockedBy"]:
+            _shut(title)
+    return view
 
 
 def _known(title_id: str) -> bool:
-    return _entry(title_id) is not None or _shelved_title(title_id) is not None
+    return _entry(title_id) is not None or _gone_title(title_id) is not None
 
 
 def artwork(
@@ -773,9 +853,9 @@ def artwork(
 ) -> Path | None:
     if not config.TMDB_TOKEN:
         return None
-    found = _entry(title_id)
-    if found is None and _shelved_title(title_id) is None:
+    if not _known(title_id):
         return None
+    found = _entry(title_id)
     match = _match(title_id)
     if not match or match["tmdb_id"] is None:
         return None
@@ -829,8 +909,6 @@ def _save_candidates(title_id: str, candidates: list[dict]) -> None:
 async def search_candidates(title_id: str, query: str | None = None) -> list[dict]:
     """TMDB candidates for a manual match; the latest search decides which posters are served."""
     title = await run_in_threadpool(known_title, title_id)
-    if title is None:
-        raise NotFound("Title not found")
     if not (query and query.strip()):
         match = await run_in_threadpool(_match, title_id)
         query = match["title"] if match and match["tmdb_id"] is not None and match["title"] else title["title"]
@@ -877,12 +955,10 @@ def _drop_manual(title_id: str) -> None:
         tmdb.forget_art(title_id)
 
 
-async def set_match(title_id: str, tmdb_id: int) -> dict:
-    """Store a manual match, refetch its details and artwork and return the enriched title."""
+async def set_match(title_id: str, tmdb_id: int) -> None:
+    """Store a manual match and refetch the title's details and artwork."""
     async with _title_lock(title_id):
         title = await run_in_threadpool(known_title, title_id)
-        if title is None:
-            raise NotFound("Title not found")
         async with tmdb.client() as client:
             try:
                 details = await tmdb.details(client, title["kind"], tmdb_id)
@@ -895,16 +971,12 @@ async def set_match(title_id: str, tmdb_id: int) -> dict:
                 raise TMDBError(f"details failed: {error}") from error
             await run_in_threadpool(_replace_match, record)
             await _enrich(title, client)
-    return title
 
 
-async def drop_match(title_id: str) -> dict:
-    """Drop a manual match, match automatically again and return the enriched title."""
+async def drop_match(title_id: str) -> None:
+    """Drop a manual match and match automatically again."""
     async with _title_lock(title_id):
         title = await run_in_threadpool(known_title, title_id)
-        if title is None:
-            raise NotFound("Title not found")
         await run_in_threadpool(_drop_manual, title_id)
         async with tmdb.client() as client:
             await _enrich(title, client)
-    return title

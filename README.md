@@ -11,6 +11,8 @@ Apple Watch requests go through the iPhone. The native apps use the
   via [aria2](https://aria2.github.io/) with live progress.
 - **Playback** — browse the library and play files on the TV via
   [Kodi](https://kodi.tv/)'s JSON-RPC, with full transport controls.
+- **DVD shelves** — everyone in the house has their own shelf and progress,
+  can look at the others', and can lock or hide what is theirs.
 - **Online streams** — paste a direct media URL or a website supported by
   [yt-dlp](https://github.com/yt-dlp/yt-dlp) and play it on Kodi without first
   downloading the complete video.
@@ -84,7 +86,10 @@ backend/
   aria2_client.py     aria2 JSON-RPC client
   kodi_client.py      Kodi JSON-RPC client
   config.py           env-backed configuration
-  library.py          catalog scanning and SQLite progress / metadata cache
+  library.py          catalog scanning, metadata cache and each person's progress
+  shelves.py          whose DVD is whose, and what is locked or hidden
+  tv_progress.py      progress of what plays on the TV
+  store.py            library.db: schema and connection
   tmdb.py             TMDB metadata and art client
   doctor.py           CLI diagnostics
   pyproject.toml      Python project metadata + ruff config
@@ -247,6 +252,10 @@ Kodi's user service is `systemd/interlace-kodi-desktop.service`.
 The REST API is Incandenza's control plane. Use a LAN, tailnet or gateway base URL.
 Requests carry the device key except for the loopback-only Kodi relay.
 
+The key also says who is asking: its `name` in `devices.toml` is the person's id, under which their shelf,
+progress and subtitle choices are kept, and its `person` what the app calls them. A key without `person` has
+no shelf. An admin's key is one more person here and sees nothing the others hid.
+
 ### Discovery
 
 - `GET /api/health` — liveness check
@@ -256,7 +265,7 @@ Requests carry the device key except for the loopback-only Kodi relay.
 
 ### Downloads
 
-- `GET /api/downloads` — list all downloads (active, waiting, stopped)
+- `GET /api/downloads` — list all downloads (active, waiting, stopped) but those of a title hidden from the caller
 - `POST /api/downloads` — add a magnet/HTTP URI
 - `POST /api/downloads/torrent` — upload a `.torrent` file
 - `POST /api/downloads/{gid}/pause` — pause
@@ -265,8 +274,9 @@ Requests carry the device key except for the loopback-only Kodi relay.
 
 ### Library
 
-- `GET /api/library?path=` — browse files and directories, returns disk usage
-- `DELETE /api/library` — delete a video file
+- `GET /api/library?path=` — browse files and directories, returns disk usage; without the titles locked for or
+  hidden from the caller
+- `DELETE /api/library` — delete a video file and return the catalog
 - `POST /api/upload` — upload a file into the library
 - `POST /api/upload/subtitle` — upload a subtitle beside `video_path`; without it, attach to what Kodi is playing (a stream's subtitle lives in `UPLOAD_TMP_DIR/subtitles` for a day)
 
@@ -278,8 +288,8 @@ show when any of its videos is named `SxxEyy`, otherwise a movie. Hidden entries
 and `sample` videos are left out. Metadata and art come from TMDB when
 `TMDB_TOKEN` is set, otherwise from the parsed name. Clients never reach TMDB.
 
-- `GET /api/catalog` — the unwatched titles on disk, newest first, their continue-watching row, and
-  every watched title
+- `GET /api/catalog` — the titles the caller may see, the library on disk, everyone's shelf and what the
+  caller is in the middle of
 
 ```json
 {
@@ -301,6 +311,9 @@ and `sample` videos are left out. Metadata and art come from TMDB when
       "matched": "auto",
       "cast": [{"personId": 17419, "name": "Steve Carell", "character": "Michael Scott", "profile": true}],
       "added": 1763251200,
+      "lockedBy": null,
+      "access": "open",
+      "together": false,
       "watched": null,
       "files": [
         {
@@ -333,18 +346,26 @@ and `sample` videos are left out. Metadata and art come from TMDB when
       ]
     }
   ],
+  "library": ["The.Office.US.S02.1080p.BluRay.x265-RARBG"],
+  "shelves": [
+    {
+      "person": {"id": "ding", "name": "Ding"},
+      "access": "open",
+      "want": [],
+      "watching": ["The.Office.US.S02.1080p.BluRay.x265-RARBG"],
+      "watched": ["1917 (2019) [1080p] [BluRay] [5.1] [YTS.MX]"]
+    }
+  ],
   "continue": [
     {
       "titleId": "The.Office.US.S02.1080p.BluRay.x265-RARBG",
       "path": "/downloads/The.Office.US.S02.1080p.BluRay.x265-RARBG/The.Office.US.S02E01.1080p.BluRay.x265-RARBG.mkv"
     }
-  ],
-  "watched": [
-    {"id": "1917 (2019) [1080p] [BluRay] [5.1] [YTS.MX]", "kind": "movie", "title": "1917", "…": "…",
-     "watched": 1763510400, "files": []}
   ]
 }
 ```
+
+`titles` holds every title that `library`, `shelves` and `continue` name, the watched ones whose files are gone included.
 
 | Field | Rule |
 |---|---|
@@ -361,15 +382,19 @@ and `sample` videos are left out. Metadata and art come from TMDB when
 | `cast` | TMDB's billing order, at most twelve; `profile` is whether `/api/art` has the person's photo |
 | `episodeOverview`, `airDate`, `still` | the episode's TMDB overview, air date (`YYYY-MM-DD`) and whether `/api/art` has its still; null / false for files that are not a matched episode |
 | `media` | what `ffprobe` reads from the file, cached by path, size and mtime; null until the file has been probed or when probing fails. `hdr` is `dolbyVision`, `hdr10plus`, `hdr10`, `hlg` or null, the best the file carries; `language` is the stream's ISO 639-2 tag or null; `atmos` marks a Dolby Atmos (TrueHD or E-AC-3 JOC) track |
-| `added` | the entry's mtime, Unix seconds; titles sort by it, newest first |
-| `watched` | once every video of a movie, or every episode of a show, is finished: the latest of those finishes, Unix seconds; null otherwise |
+| `added` | the entry's mtime, Unix seconds |
+| `lockedBy` | the id of whoever locked it for the caller, null when they may open it. A locked title keeps only its name, year, `poster` and `matched`; `files` is `[]` |
+| `access` | the caller's own setting for it, `open`, `locked` or `hidden`; null when it is not on their shelf |
+| `together` | whether the house watches it together and the caller's own is open |
+| `watched` | once the caller finished every video of a movie, or every episode of a show: the latest of those finishes, Unix seconds; null otherwise |
 | `files` | a show's episodes by season and episode, then its unnumbered videos by name; a movie's videos by name; `[]` for a watched title whose files are gone |
 | `season`, `episode` | from `SxxEyy`, null otherwise |
 | `lastEpisode` | the last episode of a double-episode file (`S03E12E13`, `S03E12-E13`, `S03E12-13` give 13), null otherwise; such a file's `episodeTitle` joins its episodes' titles with ` / ` and its `runtime` sums theirs |
 | `subtitles` | `.srt .ass .ssa .vtt` files in the video's folder whose name starts with the video's stem; `label` is what sits between the stem and the extension, leading `.`, `-`, `_` and spaces stripped, `""` when nothing is left |
-| `progress` | the file's progress record, null when never played |
-| `continue` | at most one per unwatched title, most recently played first: the last played file if unfinished, else the show's next file; a title whose last played file is finished with nothing after it is left out |
-| `watched` (list) | watched titles, latest `watched` first: those still on disk with their files, and those whose files are gone |
+| `progress` | the caller's progress record in the file, null when they never played it |
+| `library` | the titles on disk, newest `added` first |
+| `shelves` | the caller's first, then the others' that are not hidden. A DVD stands in `want` until its person plays it, in `watching` until they finish it, then in `watched`; each is latest first |
+| `continue` | at most one per title the caller is watching, most recently played first: the last played file if unfinished, else the show's next file; a title whose last played file is finished with nothing after it is left out |
 
 - `GET /api/art?id=<title id>&kind=poster|backdrop|logo` — the title's cached image:
   poster `image/jpeg` 500 px wide, backdrop `image/jpeg` 1280 px wide, logo `image/png` 500 px wide
@@ -381,6 +406,30 @@ and `sample` videos are left out. Metadata and art come from TMDB when
 
 Clients never reach TMDB: every image is fetched once by the server and served from its cache.
 
+Every call below that changes the catalog returns it, as `GET /api/catalog` does. One that names a title answers
+404 when there is none with that `id`.
+
+### Shelves
+
+A title is on a person's shelf once they put it there or play it. What the others may do with it is its `access`,
+which its owner sets on one DVD or on the whole shelf; the stricter of the two holds:
+
+| `access` | For the others |
+|---|---|
+| `open` | theirs to open too |
+| `locked` | on the shelf and in the library by name and cover; anything that opens or changes it answers 403 `Locked by <name>` |
+| `hidden` | nowhere: not on the shelf, in the library, in downloads or by name on the player, and every request answers 404 as if it did not exist. A hidden shelf is not listed |
+
+A DVD on one's own shelf stays theirs whatever another person did with the same one on theirs; one that is locked
+or hidden cannot be put there.
+
+- `POST /api/shelf` — `{"id"}`; puts a title on disk on the caller's shelf
+- `DELETE /api/shelf` — `{"id"}`; takes it off. Their progress stays, for when it goes back
+- `POST /api/shelf/access` — `{"id", "access"}`; sets one DVD on the caller's shelf, or the whole shelf without `id`
+- `POST` / `DELETE /api/shelf/together` — `{"id"}`; the house watches it together: it goes on everyone's shelf, and
+  progress by one moves the others along, never back. It leaves out whoever locked or hid theirs, and ends when
+  someone takes it off their shelf
+
 ### Matching
 
 A wrong automatic match is corrected by hand. A manual match outlives rescans and server restarts and
@@ -391,40 +440,36 @@ is keyed by the title `id`.
   title's current name; `year` and `overview` may be null; `poster` is whether `/api/catalog/poster` has one
 - `GET /api/catalog/poster?id=<title id>&tmdbId=<n>` — a candidate's poster, `image/jpeg` 185 px wide;
   only for a `tmdbId` that the latest search for that title returned, 404 otherwise
-- `POST /api/catalog/match` — `{"id", "tmdbId"}`; stores the manual match, refetches the title's details
-  and artwork, and returns the updated title as in `/api/catalog`. A `tmdbId` TMDB does not know for the
-  title's `kind` answers 404
-- `DELETE /api/catalog/match` — `{"id"}`; drops the manual match, matches automatically again and
-  returns the updated title
+- `POST /api/catalog/match` — `{"id", "tmdbId"}`; stores the manual match and refetches the title's details
+  and artwork. A `tmdbId` TMDB does not know for the title's `kind` answers 404
+- `DELETE /api/catalog/match` — `{"id"}`; drops the manual match and matches automatically again
 
 Watched titles match the same way.
 
 ### Watched and deleting
 
-Watched and deleted are separate: the server never deletes on its own. Deleting a watched title keeps it
-on the Watched shelf with its match and artwork; deleting an unwatched one drops it. A title downloaded
-again under the same name is listed from the disk.
+Watched and deleted are separate: the server never deletes on its own. A deleted title stays in `watched`, with its
+match and artwork, on the shelf of everyone who had finished it, and leaves the others'. One downloaded again under
+the same name is there to watch again.
 
-- `POST /api/catalog/watched` — `{"id"}`; finishes every unfinished file of a title on disk at its known
-  duration and returns `{"ok": true}`; 404 when no title on disk has that `id`
-- `DELETE /api/catalog/watched` — `{"id"}`; forgets the progress of every file of a title on disk and
-  returns `{"ok": true}`; 404 as above
-- `DELETE /api/catalog/title` — `{"id"}`; deletes the title's entry under `DOWNLOAD_DIR` (a loose file
-  with its sidecar subtitles) and returns `{"ok": true}`; 404 as above
+- `POST /api/catalog/watched` — `{"id"}`; finishes every file of a title on disk the caller has not, at its known duration
+- `DELETE /api/catalog/watched` — `{"id"}`; forgets the caller's progress in every file of a title on disk
+- `DELETE /api/catalog/title` — `{"id"}`; deletes the title's entry under `DOWNLOAD_DIR`, a loose file with its
+  sidecar subtitles
 
 ### Progress
 
-One record per file, shared by every device. `path` is a library video's absolute
-path: outside `DOWNLOAD_DIR` answers 403, a missing file 404.
+One record per person and file. `path` is a library video's absolute path: outside `DOWNLOAD_DIR` answers 403, a
+missing file 404.
 
-- `GET /api/progress?path=` — `{"path", "position", "duration", "finished", "updated"}`; 404 when the file has none
+- `GET /api/progress?path=` — `{"path", "position", "duration", "finished", "updated"}`; 404 when the caller has none
 - `POST /api/progress` — `{"path", "position", "duration"}` in seconds; stores and returns the record.
   `finished` is `position >= 0.9 × duration`; `updated` is the server's Unix time
 - `DELETE /api/progress` — `{"path"}`; forgets the record and returns `{"ok": true}`
 
 ### Subtitle choice
 
-The subtitle picked for a file, shared by every device, with the same `path` rules as progress.
+The subtitle a person picked for a file, with the same `path` rules as progress.
 `subtitle` is one of:
 
 | `subtitle` | Means |
@@ -450,7 +495,8 @@ The subtitle picked for a file, shared by every device, with the same `path` rul
 
 ### Playback
 
-- `POST /api/play` — play a file by path
+- `POST /api/play` — play a library video on the TV, from where the caller is in it. The server keeps their
+  progress from there, through the episodes Kodi goes on to, until something else plays
 - `POST /api/stream` — resolve and play a public HTTP(S) media or website URL
 
 For 720p/1080p website streams, install ffmpeg system-wide or create the local
