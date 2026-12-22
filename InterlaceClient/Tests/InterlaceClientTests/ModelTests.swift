@@ -32,11 +32,12 @@ import Testing
 
 @Test func catalogFixtureDecodesEveryField() throws {
     let catalog = try decodeFixture("catalog", as: CatalogResponse.self)
-    #expect(catalog.titles.count == 4)
+    #expect(catalog.titles.count == 3)
     let movie = catalog.titles[0]
     #expect(movie.id == "Unmatched.1080p.mkv" && movie.kind == .movie && movie.title == "Unmatched")
     #expect(movie.year == nil && movie.overview == nil && movie.tmdbId == nil && movie.matched == nil)
-    #expect(movie.watched == nil)
+    #expect(movie.people.map(\.person) == ["ding", "sienna"] && movie.people.allSatisfy { $0.state == nil && $0.next == nil })
+    #expect(movie.company == CatalogCompany(tv: ["ding"], device: ["ding"]) && movie.screen == nil)
     #expect(!movie.poster && !movie.backdrop && !movie.logo && movie.added == 1763424000)
     #expect(movie.runtime == nil && movie.certification == nil)
     #expect(movie.genres.isEmpty && movie.crew.isEmpty && movie.cast.isEmpty)
@@ -47,7 +48,7 @@ import Testing
     #expect(movieFile.season == nil && movieFile.episode == nil && movieFile.episodeTitle == nil)
     #expect(movieFile.episodeOverview == nil && movieFile.airDate == nil && movieFile.runtime == nil)
     #expect(!movieFile.still && movieFile.media == nil)
-    #expect(movieFile.subtitles.isEmpty && movieFile.progress == nil)
+    #expect(movieFile.subtitles.isEmpty && movieFile.progress.isEmpty)
 
     let show = catalog.titles[1]
     let showID = "The.Office.US.S02.1080p.BluRay.x265-RARBG"
@@ -90,8 +91,8 @@ import Testing
     let subtitleName = "The.Office.US.S02E01.1080p.BluRay.x265-RARBG-cn.srt"
     #expect(subtitle.path == "/downloads/\(showID)/\(subtitleName)" && subtitle.id == subtitle.path)
     #expect(subtitle.name == subtitleName && subtitle.label == "cn")
-    let progress = try #require(episode.progress)
-    #expect(progress.path == nil && progress.position == 754.2 && progress.duration == 1320)
+    let progress = try #require(episode.progress["ding"])
+    #expect(episode.progress.count == 1 && progress.position == 754.2 && progress.duration == 1320)
     #expect(!progress.finished && progress.updated == 1763337600)
     let nextEpisode = show.files[1]
     let nextName = "The.Office.US.S02E02.1080p.BluRay.x265-RARBG.mkv"
@@ -100,27 +101,18 @@ import Testing
     #expect(nextEpisode.season == 2 && nextEpisode.episode == 2 && nextEpisode.episodeTitle == nil)
     #expect(nextEpisode.episodeOverview == nil && nextEpisode.airDate == nil && nextEpisode.runtime == nil)
     #expect(!nextEpisode.still && nextEpisode.media == nil)
-    #expect(nextEpisode.subtitles.isEmpty && nextEpisode.progress == nil)
-    #expect(catalog.continueWatching.count == 1)
-    let item = try #require(catalog.continueWatching.first)
-    #expect(item.titleId == showID && item.path == episodePath)
-    #expect(catalog.library == [movie.id, show.id, "Locked.2022.1080p.mkv"])
-    #expect(movie.lockedBy == nil && movie.access == nil && !movie.together)
-    #expect(show.lockedBy == nil && show.access == .locked && show.together)
+    #expect(nextEpisode.subtitles.isEmpty && nextEpisode.progress.isEmpty)
+    #expect(show.people == [
+        CatalogStanding(person: "ding", state: .watching, since: 1763337600, next: episodePath),
+        CatalogStanding(person: "sienna", state: .want, since: 1763300000, next: episodePath),
+    ])
+    #expect(show.company == CatalogCompany(tv: ["ding", "sienna"], device: ["ding"]) && show.screen == .tv)
     let watched = catalog.titles[2]
     #expect(watched.id == "1917 (2019) [1080p] [BluRay] [5.1] [YTS.MX]" && watched.title == "1917")
-    #expect(watched.watched == 1763510400 && watched.added == 1763078400 && watched.files.isEmpty)
-    #expect(watched.matched == .manual && watched.access == .open)
-    let locked = catalog.titles[3]
-    #expect(locked.lockedBy == "sienna" && locked.access == nil && locked.poster && locked.files.isEmpty)
-    #expect(catalog.shelves.map(\.person.name) == ["Ding", "Tianyi"] && catalog.shelves.map(\.id) == ["ding", "sienna"])
-    #expect(catalog.shelves.map(\.access) == [.open, .locked])
-    let shelf = catalog.shelves[0]
-    #expect(shelf.want.isEmpty && shelf.watching == [show.id] && shelf.watched == [watched.id])
+    #expect(watched.added == 1763078400 && watched.files.isEmpty && watched.matched == .manual)
+    #expect(watched.people[0] == CatalogStanding(person: "ding", state: .watched, since: 1763510400, next: nil))
 
     let encoded = try JSONEncoder().encode(catalog)
-    let json = try #require(JSONSerialization.jsonObject(with: encoded) as? [String: Any])
-    #expect(json["continue"] != nil && json["continueWatching"] == nil)
     #expect(try JSONDecoder().decode(CatalogResponse.self, from: encoded) == catalog)
 }
 
@@ -192,12 +184,10 @@ func catalogMediaDecodesHDRAndStreamMetadata(rawValue: String, hdr: HDRFormat) t
     var broken = titles[0]
     broken["added"] = "yesterday"
     json["titles"] = [broken] + titles + [["id": "half a title"]]
-    json["continue"] = (json["continue"] as? [Any] ?? []) + [["titleId": 7]]
     let catalog = try JSONDecoder().decode(CatalogResponse.self, from: JSONSerialization.data(withJSONObject: json))
     #expect(catalog.titles.map(\.id) == titles.map { $0["id"] as? String })
     let decoded = catalog.titles[1]
     #expect(decoded.kind == .other && decoded.matched == .other && decoded.files[0].media?.video.hdr == .other)
-    #expect(catalog.continueWatching.count == 1)
 }
 
 @Test func capabilitiesLeaveOutStreamQualitiesThisClientCannotRequest() throws {
@@ -227,9 +217,10 @@ func catalogMediaDecodesHDRAndStreamMetadata(rawValue: String, hdr: HDRFormat) t
     #expect(candidateJSON[0]["tmdbId"] != nil && candidateJSON[0]["tmdbID"] == nil)
 }
 
-@Test func progressFixtureIncludesItsPathAndServerTimestamp() throws {
-    let progress = try decodeFixture("progress", as: PlaybackProgress.self)
-    #expect(progress.path == "/downloads/The.Office.US.S02.1080p.BluRay.x265-RARBG/The.Office.US.S02E01.1080p.BluRay.x265-RARBG.mkv")
+@Test func progressFixtureHoldsEveryonesBookmark() throws {
+    let marks = try decodeFixture("progress", as: [String: PlaybackProgress].self)
+    #expect(marks.count == 2 && marks["sienna"]?.finished == true)
+    let progress = try #require(marks["ding"])
     #expect(progress.position == 754.2 && progress.duration == 1320)
     #expect(!progress.finished && progress.updated == 1763337600)
 }
@@ -290,7 +281,7 @@ func catalogMediaDecodesHDRAndStreamMetadata(rawValue: String, hdr: HDRFormat) t
     #expect(player.active && player.playerID == 1)
     #expect(player.title == "An episode" && player.file == "/downloads/Series/Episode.mkv")
     #expect(player.percentage == 25.5 && player.time == 120 && player.totalTime == 480 && player.speed == 1)
-    #expect(player.volume == 65 && player.muted == false)
+    #expect(player.volume == 65 && player.muted == false && player.people == ["ding", "sienna"])
     #expect(player.currentAudioIndex == 0 && player.currentAudioStream?.channels == 2)
     #expect(player.currentAudioStream?.language == "eng" && player.currentAudioStream?.codec == "aac")
     #expect(player.currentVideoIndex == 0 && player.currentVideoStream?.codec == "hevc")

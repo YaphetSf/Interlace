@@ -21,10 +21,12 @@ import Testing
     #expect(try await client.deleteLibraryItem(path: "/downloads/Series/Episode.mkv") == catalog)
     #expect(try await client.thumbnail(path: "/downloads/Film & Cut.mkv") == Data([0xFF, 0xD8, 0xFF, 0xD9]))
     try await client.play(path: "/downloads/Series/Episode.mkv")
+    try await client.play(path: "/downloads/Series/Episode.mkv", people: ["ding", "sienna"], position: 12.5)
     try await client.stream(url: "https://example.test/watch?v=1", quality: .compatible)
     try await client.stream(url: "https://example.test/watch?v=1", quality: .p720)
     try await client.stream(url: "https://example.test/watch?v=1")
     _ = try await client.player()
+    try await client.setPeople(["ding"])
     try await client.playPause()
     try await client.stop()
     try await client.seek(percentage: 42.5)
@@ -58,17 +60,12 @@ import Testing
     #expect(try await client.markWatched(titleID: matchTitleID) == catalog)
     #expect(try await client.markUnwatched(titleID: matchTitleID) == catalog)
     #expect(try await client.deleteTitle(titleID: matchTitleID) == catalog)
-    #expect(try await client.putOnShelf(titleID: matchTitleID) == catalog)
-    #expect(try await client.takeOffShelf(titleID: matchTitleID) == catalog)
-    #expect(try await client.setAccess(.hidden, titleID: matchTitleID) == catalog)
-    #expect(try await client.setAccess(.locked, titleID: nil) == catalog)
-    #expect(try await client.setTogether(true, titleID: matchTitleID) == catalog)
-    #expect(try await client.setTogether(false, titleID: matchTitleID) == catalog)
+    #expect(try await client.addBookmark(titleID: matchTitleID) == catalog)
+    #expect(try await client.removeBookmark(titleID: matchTitleID) == catalog)
     let progressPath = "/downloads/The.Office.US.S02.1080p.BluRay.x265-RARBG/The.Office.US.S02E01.1080p.BluRay.x265-RARBG.mkv"
-    let progress = try decodeFixture("progress", as: PlaybackProgress.self)
+    let progress = try decodeFixture("progress", as: [String: PlaybackProgress].self)
     #expect(try await client.progress(path: progressPath) == progress)
-    #expect(try await client.saveProgress(path: progressPath, position: 754.2, duration: 1320) == progress)
-    #expect(try await client.clearProgress(path: progressPath).ok)
+    try await client.saveProgress(path: progressPath, position: 754.2, duration: 1320, people: ["ding", "sienna"], sitting: "one")
     let choice = try decodeFixture("subtitle-choice", as: SubtitleChoiceRecord.self)
     let sidecar = SubtitleChoice.sidecar(label: "cn", name: "The.Office.US.S02E01.1080p.BluRay.x265-RARBG-cn.srt")
     #expect(try await client.subtitleChoice(path: progressPath) == sidecar)
@@ -98,11 +95,13 @@ import Testing
         .init(method: .get, path: "/api/library", query: [.init(name: "path", value: "Series/Season 1 & extras")]),
         .init(method: .delete, path: "/api/library", json: #"{"path":"/downloads/Series/Episode.mkv"}"#),
         .init(method: .get, path: "/api/thumbnail", query: [.init(name: "path", value: "/downloads/Film & Cut.mkv")]),
-        .init(method: .post, path: "/api/play", json: #"{"path":"/downloads/Series/Episode.mkv"}"#),
+        .init(method: .post, path: "/api/play", json: #"{"path":"/downloads/Series/Episode.mkv","people":[]}"#),
+        .init(method: .post, path: "/api/play", json: #"{"path":"/downloads/Series/Episode.mkv","people":["ding","sienna"],"position":12.5}"#),
         .init(method: .post, path: "/api/stream", json: #"{"url":"https://example.test/watch?v=1","quality":"compatible"}"#),
         .init(method: .post, path: "/api/stream", json: #"{"url":"https://example.test/watch?v=1","quality":"720p"}"#),
         .init(method: .post, path: "/api/stream", json: #"{"url":"https://example.test/watch?v=1","quality":"1080p"}"#),
         .init(method: .get, path: "/api/player"),
+        .init(method: .post, path: "/api/player/people", json: #"{"people":["ding"]}"#),
         .init(method: .post, path: "/api/player/playpause"),
         .init(method: .post, path: "/api/player/stop"),
         .init(method: .post, path: "/api/player/seek", json: #"{"percentage":42.5}"#),
@@ -134,15 +133,10 @@ import Testing
         .init(method: .post, path: "/api/catalog/watched", json: #"{"id":"\#(matchTitleID)"}"#),
         .init(method: .delete, path: "/api/catalog/watched", json: #"{"id":"\#(matchTitleID)"}"#),
         .init(method: .delete, path: "/api/catalog/title", json: #"{"id":"\#(matchTitleID)"}"#),
-        .init(method: .post, path: "/api/shelf", json: #"{"id":"\#(matchTitleID)"}"#),
-        .init(method: .delete, path: "/api/shelf", json: #"{"id":"\#(matchTitleID)"}"#),
-        .init(method: .post, path: "/api/shelf/access", json: #"{"access":"hidden","id":"\#(matchTitleID)"}"#),
-        .init(method: .post, path: "/api/shelf/access", json: #"{"access":"locked"}"#),
-        .init(method: .post, path: "/api/shelf/together", json: #"{"id":"\#(matchTitleID)"}"#),
-        .init(method: .delete, path: "/api/shelf/together", json: #"{"id":"\#(matchTitleID)"}"#),
+        .init(method: .post, path: "/api/bookmark", json: #"{"id":"\#(matchTitleID)"}"#),
+        .init(method: .delete, path: "/api/bookmark", json: #"{"id":"\#(matchTitleID)"}"#),
         .init(method: .get, path: "/api/progress", query: [.init(name: "path", value: progressPath)]),
-        .init(method: .post, path: "/api/progress", json: #"{"path":"\#(progressPath)","position":754.2,"duration":1320.0}"#),
-        .init(method: .delete, path: "/api/progress", json: #"{"path":"\#(progressPath)"}"#),
+        .init(method: .post, path: "/api/progress", json: #"{"path":"\#(progressPath)","position":754.2,"duration":1320.0,"people":["ding","sienna"],"sitting":"one"}"#),
         .init(method: .get, path: "/api/subtitle-choice", query: [.init(name: "path", value: progressPath)]),
         .init(method: .post, path: "/api/subtitle-choice", json: #"{"path":"\#(progressPath)","subtitle":{"kind":"sidecar","label":"cn","name":"The.Office.US.S02E01.1080p.BluRay.x265-RARBG-cn.srt"}}"#),
         .init(method: .post, path: "/api/subtitle-choice", json: #"{"path":"\#(progressPath)","subtitle":{"kind":"off"}}"#),

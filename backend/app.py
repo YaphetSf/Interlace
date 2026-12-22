@@ -18,15 +18,15 @@ from fastapi.responses import FileResponse, JSONResponse, Response, StreamingRes
 from pydantic import BaseModel, Field
 from starlette.concurrency import run_in_threadpool
 
+import auth
+import bookmarks
 import config
 import library as catalog_library
-import shelves
 from aria2_client import Aria2
 from auth import Device, require_device
 from kodi_client import Kodi
 from library import SUBTITLE_SUFFIXES as _SUBTITLE_SUFFIXES
 from library import VIDEO_EXT
-from shelves import Access
 from stream_relay import StreamRelayError, register_relay, relay_playback_url, relay_stream
 from stream_resolver import StreamResolutionError, resolve_stream
 from tv_progress import TVProgress
@@ -138,11 +138,6 @@ async def not_found(request: Request, error: catalog_library.NotFound):
     return JSONResponse({"detail": str(error)}, 404)
 
 
-@app.exception_handler(catalog_library.Locked)
-async def locked(request: Request, error: catalog_library.Locked):
-    return JSONResponse({"detail": str(error)}, 403)
-
-
 @app.exception_handler(catalog_library.TMDBError)
 async def tmdb_failed(request: Request, error: catalog_library.TMDBError):
     logger.warning("TMDB matching failed: %s", error)
@@ -157,18 +152,18 @@ def library_path(path: str, *, allow_root: bool = False) -> Path:
     return resolved
 
 
-def open_path(person: str, path: str) -> Path:
-    """A path in the library this person may open."""
+def library_video(path: str) -> Path:
     target = library_path(path)
-    catalog_library.require_path_open(person, target)
-    return target
-
-
-def open_video(person: str, path: str) -> Path:
-    target = open_path(person, path)
     if target.suffix.lower() not in VIDEO_EXT or not target.is_file():
         raise HTTPException(404, "Video not found")
     return target
+
+
+def viewers(people: list[str], person: str) -> list[str]:
+    """Who is watching: those named, or whoever asks."""
+    if unknown := set(people) - set(auth.registry.people()) - {person}:
+        raise HTTPException(422, f"Nobody here is {', '.join(sorted(unknown))}")
+    return list(dict.fromkeys(people)) or [person]
 
 
 class UriIn(BaseModel):
@@ -176,7 +171,12 @@ class UriIn(BaseModel):
 
 
 class PlayIn(BaseModel):
+    """`people` are who is watching, the last to watch the title on the TV when none are named; `position` is
+    where to start, where they are in the file when it is not given."""
+
     path: str
+    people: list[str] = []
+    position: float | None = Field(default=None, ge=0, allow_inf_nan=False)
 
 
 class StreamIn(BaseModel):
@@ -192,6 +192,13 @@ class ProgressIn(BaseModel):
     path: str
     position: float = Field(ge=0, allow_inf_nan=False)
     duration: float = Field(ge=0, allow_inf_nan=False)
+    people: list[str] = []
+    # One opening of the file, named by the player.
+    sitting: str = Field(min_length=1, max_length=64)
+
+
+class PeopleIn(BaseModel):
+    people: list[str] = Field(min_length=1)
 
 
 class SubtitleOff(BaseModel):
@@ -222,13 +229,6 @@ class MatchIn(BaseModel):
 
 class TitleIn(BaseModel):
     id: str
-
-
-class AccessIn(BaseModel):
-    """`id` names one DVD on the caller's shelf, none the whole shelf."""
-
-    id: str | None = None
-    access: Access
 
 
 class SeekIn(BaseModel):
@@ -415,15 +415,12 @@ async def system_stats():
 
 # ---------- downloads ----------
 @api.get("/api/downloads")
-async def list_downloads(person: Person):
+async def list_downloads():
     try:
-        downloads = await aria2.all_downloads()
+        return await aria2.all_downloads()
     except Exception as e:
         logger.error("aria2 list_downloads failed: %s", e)
         raise HTTPException(502, f"aria2: {e}")
-    snapshot = await run_in_threadpool(shelves.read)
-    # aria2 saves a download under its name, which makes it the title's id; a magnet's metadata has it too.
-    return [item for item in downloads if not snapshot.hides(person, item["name"].removeprefix("[METADATA]"))]
 
 
 @api.post("/api/downloads")
@@ -445,7 +442,7 @@ async def add_torrent(file: UploadFile = File(...)):
 
 
 @api.post("/api/upload")
-def upload_file(person: Person, path: str = Form(""), file: UploadFile = File(...)):
+def upload_file(path: str = Form(""), file: UploadFile = File(...)):
     try:
         root = config.DOWNLOAD_DIR.resolve()
         target_dir = root
@@ -466,20 +463,19 @@ def upload_file(person: Person, path: str = Form(""), file: UploadFile = File(..
         # Security check on final resolved target path
         if root not in target_path.parents:
             raise HTTPException(status_code=403, detail="Access denied: File destination outside download directory.")
-        catalog_library.require_path_open(person, target_path)
 
         target_path.parent.mkdir(parents=True, exist_ok=True)
         with target_path.open("wb") as buffer:
             shutil.copyfileobj(file.file, buffer)
         return {"ok": True, "filename": str(target_path.relative_to(root))}
-    except (HTTPException, catalog_library.NotFound, catalog_library.Locked):
+    except HTTPException:
         raise
     except Exception as e:
         raise HTTPException(status_code=500, detail=str(e))
 
 
 @api.post("/api/upload/subtitle")
-async def upload_subtitle(person: Person, file: UploadFile = File(...), video_path: str | None = Form(None)):
+async def upload_subtitle(file: UploadFile = File(...), video_path: str | None = Form(None)):
     try:
         root = config.DOWNLOAD_DIR.resolve()
         if video_path is None:
@@ -492,10 +488,8 @@ async def upload_subtitle(person: Person, file: UploadFile = File(...), video_pa
             video_p = Path(kodi_file).resolve() if kodi_file.startswith("/") else None
             if video_p is not None and (root not in video_p.parents or not video_p.exists()):
                 video_p = None
-            if video_p is not None:
-                open_path(person, str(video_p))
         else:
-            video_p = open_path(person, video_path)
+            video_p = library_path(video_path)
             if not video_p.exists():
                 raise HTTPException(status_code=404, detail="Video file not found.")
             kodi_file = str(video_p)
@@ -521,7 +515,7 @@ async def upload_subtitle(person: Person, file: UploadFile = File(...), video_pa
             activated = False
 
         return {"ok": True, "filename": target_sub_path.name, "activated": activated}
-    except (HTTPException, catalog_library.NotFound, catalog_library.Locked):
+    except HTTPException:
         raise
     except Exception as e:
         raise HTTPException(status_code=500, detail=str(e))
@@ -588,9 +582,9 @@ async def _generate_thumbnail(video_path: Path) -> Path | None:
 
 
 @api.get("/api/thumbnail")
-async def thumbnail(path: str, person: Person):
+async def thumbnail(path: str):
     """Serve a lazily-generated thumbnail for a video file."""
-    video_path = open_path(person, path)
+    video_path = library_path(path)
     if not video_path.is_file():
         raise HTTPException(status_code=404, detail="Video not found")
     result = await _generate_thumbnail(video_path)
@@ -601,18 +595,13 @@ async def thumbnail(path: str, person: Person):
 
 # ---------- library ----------
 @api.get("/api/library")
-async def library(person: Person, path: str = ""):
+async def library(path: str = ""):
     root = config.DOWNLOAD_DIR.resolve()
     target_dir = library_path(str(root / path.strip("/")), allow_root=True)
-    if target_dir != root:
-        open_path(person, str(target_dir))
-    snapshot = shelves.read()
 
     items = []
     if target_dir.exists() and target_dir.is_dir():
         for p in sorted(target_dir.iterdir()):
-            if target_dir == root and snapshot.bar(person, p.name):
-                continue
             if p.is_dir():
                 # Check recursively if the directory contains at least one video file
                 def has_videos(d: Path) -> bool:
@@ -664,7 +653,7 @@ async def library(person: Person, path: str = ""):
 
 @api.delete("/api/library")
 async def delete_library_item(body: DeleteIn, person: Person):
-    target_path = open_path(person, body.path)
+    target_path = library_path(body.path)
     try:
         if not target_path.exists():
             raise HTTPException(status_code=404, detail="Path not found.")
@@ -681,7 +670,7 @@ async def delete_library_item(body: DeleteIn, person: Person):
     return await catalog_library.catalog(person)
 
 
-# ---------- catalog and shelves ----------
+# ---------- catalog ----------
 # Everything here that changes the catalog answers with it.
 @api.get("/api/catalog")
 async def catalog(person: Person):
@@ -692,15 +681,10 @@ async def catalog(person: Person):
 def art(
     id: str,
     kind: Literal["poster", "backdrop", "logo", "profile", "still"],
-    viewer: Person,
     person: int | None = None,
     season: int | None = None,
     episode: int | None = None,
 ):
-    bar = shelves.read().bar(viewer, id)
-    # A locked DVD shows its cover.
-    if bar and not (bar.access == "locked" and kind == "poster"):
-        catalog_library.require_open(viewer, id)
     path = catalog_library.artwork(id, kind, person=person, season=season, episode=episode)
     if path is None:
         raise HTTPException(404, "Art not found")
@@ -713,14 +697,12 @@ def tmdb_configured():
 
 
 @api.get("/api/catalog/search", dependencies=[Depends(tmdb_configured)])
-async def catalog_search(id: str, person: Person, query: str | None = None):
-    catalog_library.require_open(person, id)
+async def catalog_search(id: str, query: str | None = None):
     return await catalog_library.search_candidates(id, query)
 
 
 @api.get("/api/catalog/poster")
-def catalog_poster(id: str, person: Person, tmdb_id: int = Query(alias="tmdbId")):
-    catalog_library.require_open(person, id)
+def catalog_poster(id: str, tmdb_id: int = Query(alias="tmdbId")):
     path = catalog_library.candidate_poster(id, tmdb_id)
     if path is None:
         raise HTTPException(404, "Poster not found")
@@ -729,75 +711,55 @@ def catalog_poster(id: str, person: Person, tmdb_id: int = Query(alias="tmdbId")
 
 @api.post("/api/catalog/match", dependencies=[Depends(tmdb_configured)])
 async def catalog_match(body: MatchIn, person: Person):
-    catalog_library.require_open(person, body.id)
     await catalog_library.set_match(body.id, body.tmdb_id)
     return await catalog_library.catalog(person)
 
 
 @api.delete("/api/catalog/match", dependencies=[Depends(tmdb_configured)])
 async def catalog_unmatch(body: TitleIn, person: Person):
-    catalog_library.require_open(person, body.id)
     await catalog_library.drop_match(body.id)
     return await catalog_library.catalog(person)
 
 
-async def changed(person: str, title_id: str, change, *args) -> dict:
-    """Runs a change to a title this person may open, and answers with their catalog after it."""
-    catalog_library.require_open(person, title_id)
+async def changed(person: str, change, *args) -> dict:
+    """Runs a change and answers with the catalog after it."""
     await run_in_threadpool(change, *args)
     return await catalog_library.catalog(person)
 
 
 @api.post("/api/catalog/watched")
 async def catalog_watched(body: TitleIn, person: Person):
-    return await changed(person, body.id, catalog_library.mark_watched, person, body.id)
+    return await changed(person, catalog_library.mark_watched, person, body.id)
 
 
 @api.delete("/api/catalog/watched")
 async def catalog_unwatched(body: TitleIn, person: Person):
-    return await changed(person, body.id, catalog_library.mark_unwatched, person, body.id)
+    return await changed(person, catalog_library.mark_unwatched, person, body.id)
 
 
 @api.delete("/api/catalog/title")
 async def catalog_delete(body: TitleIn, person: Person):
     try:
-        return await changed(person, body.id, catalog_library.delete_title, body.id)
-    except catalog_library.Locked:
-        raise
+        return await changed(person, catalog_library.delete_title, body.id)
     except OSError as e:
         raise HTTPException(500, str(e))
 
 
-@api.post("/api/shelf")
-async def shelf_put(body: TitleIn, person: Person):
-    return await changed(person, body.id, catalog_library.put_on_shelf, person, body.id)
+@api.post("/api/bookmark")
+async def bookmark(body: TitleIn, person: Person):
+    """Makes a title the caller's before they have played it: they want to watch it."""
+    return await changed(person, catalog_library.want, person, body.id)
 
 
-@api.delete("/api/shelf")
-async def shelf_take(body: TitleIn, person: Person):
-    return await changed(person, body.id, shelves.take, person, body.id)
-
-
-@api.post("/api/shelf/access")
-async def shelf_access(body: AccessIn, person: Person):
-    await run_in_threadpool(catalog_library.set_access, person, body.id, body.access)
-    return await catalog_library.catalog(person)
-
-
-@api.post("/api/shelf/together")
-async def shelf_together(body: TitleIn, person: Person):
-    return await changed(person, body.id, catalog_library.set_together, body.id, True)
-
-
-@api.delete("/api/shelf/together")
-async def shelf_apart(body: TitleIn, person: Person):
-    return await changed(person, body.id, catalog_library.set_together, body.id, False)
+@api.delete("/api/bookmark")
+async def remove_bookmark(body: TitleIn, person: Person):
+    return await changed(person, catalog_library.remove_bookmark, person, body.id)
 
 
 # ---------- on-device playback ----------
 @api.api_route("/api/file", methods=["GET", "HEAD"])
-def library_file(path: str, person: Person):
-    target = open_path(person, path)
+def library_file(path: str):
+    target = library_path(path)
     suffix = target.suffix.lower()
     if suffix not in VIDEO_EXT | _SUBTITLE_SUFFIXES:
         raise HTTPException(403, "Access denied: Unsupported file extension.")
@@ -814,44 +776,43 @@ def library_file(path: str, person: Person):
 
 
 @api.get("/api/progress")
-def get_progress(path: str, person: Person):
-    record = catalog_library.get_progress(person, open_video(person, path))
-    if record is None:
-        raise HTTPException(404, "Progress not found")
-    return record
+def get_progress(path: str):
+    """Everyone's bookmark in a file, by person."""
+    return bookmarks.progress(library_video(path))
 
 
 @api.post("/api/progress")
 def save_progress(body: ProgressIn, person: Person):
-    return catalog_library.save_progress(person, open_video(person, body.path), body.position, body.duration)
-
-
-@api.delete("/api/progress")
-def delete_progress(body: DeleteIn, person: Person):
-    catalog_library.delete_progress(person, open_video(person, body.path))
+    people = viewers(body.people, person)
+    bookmarks.save_progress(people, library_video(body.path), body.position, body.duration, body.sitting)
     return {"ok": True}
 
 
 @api.get("/api/subtitle-choice")
 def get_subtitle_choice(path: str, person: Person):
-    return catalog_library.subtitle_choice(person, open_video(person, path))
+    return bookmarks.subtitle_choice(person, library_video(path))
 
 
 @api.post("/api/subtitle-choice")
 def save_subtitle_choice(body: SubtitleChoiceIn, person: Person):
     choice = body.subtitle.model_dump(exclude_none=True)
-    return catalog_library.save_subtitle_choice(person, open_video(person, body.path), choice)
+    return bookmarks.save_subtitle_choice(person, library_video(body.path), choice)
 
 
 # ---------- playback ----------
 @api.post("/api/play")
 async def play(body: PlayIn, person: Person):
-    """Plays a video on the TV, from where this person is in it, and keeps their progress from there."""
-    video = open_video(person, body.path)
+    """Plays a video on the TV and keeps the bookmarks of whoever is watching."""
+    video = library_video(body.path)
+    people = (
+        viewers(body.people, person)
+        if body.people
+        else await run_in_threadpool(bookmarks.company, person, bookmarks.title_id(video), "tv")
+    )
     logger.info("play requested: path=%r", body.path)
     try:
         await kodi.play_file(str(video))
-        tv_progress.follow(person, video)
+        tv_progress.follow(people, video, body.position)
         return {"ok": True}
     except Exception as e:
         logger.error("kodi play_file failed for path=%r: %s", body.path, e)
@@ -901,17 +862,21 @@ async def stream_relay_head(token: str):
 
 
 @api.get("/api/player")
-async def player(person: Person):
+async def player():
     try:
         playing = await kodi.now_playing()
     except Exception as e:
         logger.error("kodi now_playing failed: %s", e)
         raise HTTPException(502, f"kodi: {e}")
-    title_id = catalog_library.title_of(playing.get("file"))
-    # The controls stay everyone's; what plays is named only to those who may open it.
-    if title_id and (await run_in_threadpool(shelves.read)).bar(person, title_id):
-        playing |= {"title": "", "file": ""}
-    return playing
+    return playing | {"people": tv_progress.watching(playing.get("file"))}
+
+
+@api.post("/api/player/people")
+async def player_people(body: PeopleIn, person: Person):
+    """Who is watching the TV from now on."""
+    if not tv_progress.change(viewers(body.people, person)):
+        raise HTTPException(409, "Nothing is playing.")
+    return {"ok": True}
 
 
 @api.post("/api/player/playpause")

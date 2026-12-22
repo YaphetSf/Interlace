@@ -143,53 +143,38 @@ public struct InterlaceClient: Sendable {
         try await send(json("/api/catalog/watched", method: .delete, body: TitleRequest(id: titleID)))
     }
 
-    /// Deletes a title's files; it stays on the shelf of everyone who had finished it.
+    /// Deletes a title's files; it stays in the catalog for everyone who had finished it.
     @discardableResult
     public func deleteTitle(titleID: String) async throws -> CatalogResponse {
         try await send(json("/api/catalog/title", method: .delete, body: TitleRequest(id: titleID)))
     }
 
-    /// Puts a title on the person's own shelf.
+    /// Makes a title the person's before they have played it: they want to watch it.
     @discardableResult
-    public func putOnShelf(titleID: String) async throws -> CatalogResponse {
-        try await send(json("/api/shelf", body: TitleRequest(id: titleID)))
+    public func addBookmark(titleID: String) async throws -> CatalogResponse {
+        try await send(json("/api/bookmark", body: TitleRequest(id: titleID)))
     }
 
-    /// Takes a title off the person's own shelf; their progress stays.
+    /// Takes the person's bookmark out of a title, and forgets the places it kept.
     @discardableResult
-    public func takeOffShelf(titleID: String) async throws -> CatalogResponse {
-        try await send(json("/api/shelf", method: .delete, body: TitleRequest(id: titleID)))
+    public func removeBookmark(titleID: String) async throws -> CatalogResponse {
+        try await send(json("/api/bookmark", method: .delete, body: TitleRequest(id: titleID)))
     }
 
-    /// What the others may do with one title on the person's own shelf, or with the whole shelf for nil.
-    @discardableResult
-    public func setAccess(_ access: CatalogAccess, titleID: String?) async throws -> CatalogResponse {
-        try await send(json("/api/shelf/access", body: AccessRequest(id: titleID, access: access)))
+    /// Everyone's bookmark in a file, by person.
+    public func progress(path: String) async throws -> [String: PlaybackProgress] {
+        try await send(InterlaceRequest(path: "/api/progress", queryItems: [.init(name: "path", value: path)]))
     }
 
-    /// Starts or ends watching a title together; starting puts it on everyone's shelf.
+    /// Moves the bookmarks of the people watching. Someone further on than the others keeps their place until the
+    /// file gets there. `sitting` names one opening of the file.
     @discardableResult
-    public func setTogether(_ together: Bool, titleID: String) async throws -> CatalogResponse {
-        try await send(json("/api/shelf/together", method: together ? .post : .delete, body: TitleRequest(id: titleID)))
-    }
-
-    public func progress(path: String) async throws -> PlaybackProgress? {
-        let response = try await transport.perform(InterlaceRequest(
-            path: "/api/progress", queryItems: [.init(name: "path", value: path)]
-        ))
-        guard response.status != 404 else { return nil }
-        let progress: PlaybackProgress = try Self.decode(response)
-        return progress
-    }
-
-    @discardableResult
-    public func saveProgress(path: String, position: Double, duration: Double) async throws -> PlaybackProgress {
-        try await send(json("/api/progress", body: ProgressRequest(path: path, position: position, duration: duration)))
-    }
-
-    @discardableResult
-    public func clearProgress(path: String) async throws -> OperationResponse {
-        try await send(json("/api/progress", method: .delete, body: PathRequest(path: path)))
+    public func saveProgress(
+        path: String, position: Double, duration: Double, people: [String], sitting: String
+    ) async throws -> OperationResponse {
+        try await send(json("/api/progress", body: ProgressRequest(
+            path: path, position: position, duration: duration, people: people, sitting: sitting
+        )))
     }
 
     /// The file's own subtitle choice, else the latest made for another file of its title.
@@ -236,9 +221,11 @@ public struct InterlaceClient: Sendable {
         )))
     }
 
+    /// Plays a video on the TV for these people, for whoever last watched the title there when there are none,
+    /// from `position` or from where the one furthest back is.
     @discardableResult
-    public func play(path: String) async throws -> OperationResponse {
-        try await send(json("/api/play", body: PathRequest(path: path)))
+    public func play(path: String, people: [String] = [], position: Double? = nil) async throws -> OperationResponse {
+        try await send(json("/api/play", body: PlayRequest(path: path, people: people, position: position)))
     }
 
     @discardableResult
@@ -248,6 +235,12 @@ public struct InterlaceClient: Sendable {
 
     public func player() async throws -> PlayerState {
         try await send(InterlaceRequest(path: "/api/player"))
+    }
+
+    /// Who is watching the TV from now on.
+    @discardableResult
+    public func setPeople(_ people: [String]) async throws -> OperationResponse {
+        try await send(json("/api/player/people", body: PeopleRequest(people: people)))
     }
 
     @discardableResult
@@ -365,8 +358,15 @@ private struct URIRequest: Encodable { let uri: String }
 private struct PathRequest: Encodable { let path: String }
 private struct MatchRequest: Encodable { let id: String; let tmdbId: Int }
 private struct TitleRequest: Encodable { let id: String }
-private struct AccessRequest: Encodable { let id: String?; let access: CatalogAccess }
-private struct ProgressRequest: Encodable { let path: String; let position: Double; let duration: Double }
+private struct PlayRequest: Encodable { let path: String; let people: [String]; let position: Double? }
+private struct PeopleRequest: Encodable { let people: [String] }
+private struct ProgressRequest: Encodable {
+    let path: String
+    let position: Double
+    let duration: Double
+    let people: [String]
+    let sitting: String
+}
 private struct SubtitleChoiceRequest: Encodable { let path: String; let subtitle: SubtitleChoice }
 private struct StreamRequest: Encodable { let url: String; let quality: StreamQuality }
 private struct SeekRequest: Encodable { let percentage: Double }

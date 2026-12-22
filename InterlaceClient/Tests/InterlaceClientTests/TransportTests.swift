@@ -54,9 +54,7 @@ import Testing
     #expect(InterlaceError.http(status: 500, detail: "").localizedDescription == "Interlace hit an error")
 }
 
-@Test func progressReturnsNilOnlyForNotFound() async throws {
-    let missing = InterlaceClient(transport: FixedTransport(response: .init(status: 404, body: Data())))
-    #expect(try await missing.progress(path: "/downloads/missing.mkv") == nil)
+@Test func progressFailuresAreTyped() async throws {
     let failed = InterlaceClient(transport: FixedTransport(response: .init(status: 500, body: Data(#"{"detail":"storage unavailable"}"#.utf8))))
     await #expect(throws: InterlaceError.http(status: 500, detail: "storage unavailable")) {
         try await failed.progress(path: "/downloads/film.mkv")

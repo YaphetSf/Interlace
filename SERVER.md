@@ -34,9 +34,9 @@ Kodi 获取的 `GET` / `HEAD /api/stream/relay/{token}` 不需要设备密钥，
 
 ## 片库数据、TMDB token 和 ffprobe
 
-- **数据**：`DATA_DIR` 默认 `~/.local/share/interlace`，里面是 `library.db`（TMDB 匹配、季、集、媒体探测是全家共用的；进度、字幕选择、DVD 架子、锁和隐藏按人存，人的 id 就是设备表里的钥匙名）和 `art/`（海报、背景图、logo、人物头像、剧照，拉过一次就缓存）。
+- **数据**：`DATA_DIR` 默认 `~/.local/share/interlace`，里面是 `library.db`（TMDB 匹配、季、集、媒体探测是全家共用的；书签、字幕选择、上次和谁一起看按人存，人的 id 就是设备表里的钥匙名）和 `art/`（海报、背景图、logo、人物头像、剧照，拉过一次就缓存）。
 - **看过和删除**：后端从不自己删文件，只有客户端调 `DELETE /api/catalog/title` 才删。删掉片子后，每个看完过它的人在 `library.db` 的 `watched` 表里各留一条，海报等图片也留着。删了什么看 `journalctl --user -u interlace | grep Deleted`。
-- **人**：设备表里带 `person` 的钥匙各有一个 DVD 架子，去掉 `person` 或删掉钥匙，架子和它的锁就不再生效，记录还在。架子上线前的共用记录在 2026-12-22 归到了 `ding`。
+- **人**：设备表里带 `person` 的钥匙各是一个人，去掉 `person` 或删掉钥匙，那个人就不再出现，记录还在。分人之前的共用记录在 2026-12-22 归到了 `ding`。
 - **TMDB**：`TMDB_TOKEN`（TMDB API Read Access Token）在 `~/Interlace/.env`；没有它片库照样返回解析出的名字，只是没有图。`TMDB_LANGUAGE` 默认 `en-US`。客户端从不直连 TMDB。
 - **ffprobe**：后端用的是 `backend/.runtime/ffmpeg/usr/bin/` 里的 ffprobe，`LD_LIBRARY_PATH` 由后端自己设到那个 runtime 的库；探测在后台跑，同时两个，按路径、大小和 mtime 缓存。
 - **部署后端改动**：在 interlace 的 `~/Interlace` 里 `git pull --ff-only`，然后 `systemctl --user restart interlace.service`；改动碰到 `library.db` 的 schema 时，先备份它。

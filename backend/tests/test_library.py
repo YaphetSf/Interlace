@@ -18,7 +18,7 @@ from app import app
 from library import ParsedName, parse_name
 from store import database
 
-from .conftest import DEVICE_KEY, INTERLACE, PHONE, write_registry
+from .conftest import DEVICE_KEY, INTERLACE, PHONE
 
 OFFICE = "The.Office.US.S02.1080p.BluRay.x265-RARBG"
 TWIN_PEAKS = "Twin.Peaks.SEASON.01.S01.COMPLETE.1080p.10bit.BluRay.6CH.x265.HEVC-PSA"
@@ -144,13 +144,8 @@ def test_catalog_without_token(client, catalog_dir, httpx_mock):
     response = client.get("/api/catalog")
     assert response.status_code == 200
     data = response.json()
-    assert set(data) == {"titles", "library", "shelves", "continue"}
-    assert data["continue"] == []
-    assert data["shelves"] == [
-        {"person": {"id": "test phone", "name": "Ding"}, "access": "open", "want": [], "watching": [], "watched": []}
-    ]
+    assert set(data) == {"titles"}
     titles = data["titles"]
-    assert data["library"] == ids(titles)
     assert len(titles) == 7
     assert [title["added"] for title in titles] == list(range(1006, 999, -1))
     assert all(type(title["added"]) is int for title in titles)
@@ -175,12 +170,12 @@ def test_catalog_without_token(client, catalog_dir, httpx_mock):
             "cast",
             "added",
             "files",
-            "lockedBy",
-            "access",
-            "together",
-            "watched",
+            "people",
+            "company",
+            "screen",
         }
-        assert title["lockedBy"] is title["access"] is title["watched"] is None and title["together"] is False
+        assert title["people"] == [{"person": "test phone", "state": None, "since": None, "next": None}]
+        assert title["company"] == {"tv": ["test phone"], "device": ["test phone"]}
         assert title["title"] == expected[title["id"]].title
         assert title["year"] == expected[title["id"]].year
         assert title["season"] == expected[title["id"]].season
@@ -210,7 +205,7 @@ def test_catalog_without_token(client, catalog_dir, httpx_mock):
             assert file["lastEpisode"] is None
             assert Path(file["path"]).is_file()
             assert file["size"] == Path(file["path"]).stat().st_size
-            assert file["progress"] is None and file["episodeTitle"] is None
+            assert file["progress"] == {} and file["episodeTitle"] is None
             assert file["episodeOverview"] is None and file["airDate"] is None and file["runtime"] is None
             assert file["still"] is False and file["media"] is None
     office = next(title for title in titles if title["id"] == OFFICE)
@@ -406,99 +401,82 @@ def test_failed_image_is_retried_without_search(client, one_movie, httpx_mock):
     assert requests[2].url == requests[3].url
 
 
-def test_progress_round_trip_and_continue(client, catalog_dir, monkeypatch):
+def watch(client, path, position=10, duration=100, **more):
+    body = {"path": str(path), "position": position, "duration": duration, "sitting": "one"} | more
+    response = client.post("/api/progress", json=body)
+    assert response.status_code == 200 and response.json() == {"ok": True}
+
+
+def mark(client, path, person="test phone"):
+    return client.get("/api/progress", params={"path": str(path)}).json().get(person)
+
+
+def going_on(client):
+    """What the client's person is in the middle of, latest first."""
+    catalog = client.get("/api/catalog").json()
+    return [(title_id, mine(catalog, title_id)["next"]) for title_id in standing(catalog)["watching"]]
+
+
+def test_progress_round_trip(client, catalog_dir, monkeypatch):
     episode = catalog_dir / OFFICE / NAMES[5][0]
     next_episode = catalog_dir / OFFICE / "The.Office.US.S02E02.1080p.BluRay.x265-RARBG.mkv"
     last_episode = catalog_dir / TWIN_PEAKS / NAMES[7][0]
-    clock = iter((100.75, 200.75, 300.75, 400.75, 500.75, 600.75))
-    monkeypatch.setattr("library.time", SimpleNamespace(time=lambda: next(clock)))
-    assert client.get("/api/progress", params={"path": str(episode)}).status_code == 404
-    response = client.post("/api/progress", json={"path": str(episode), "position": 75.2, "duration": 100})
-    assert response.status_code == 200
-    record = response.json()
-    assert type(record["updated"]) is int
-    assert record == {"path": str(episode), "position": 75.2, "duration": 100.0, "finished": False, "updated": 100}
-    fetched = client.get("/api/progress", params={"path": str(episode)}).json()
-    assert type(fetched["updated"]) is int
-    assert fetched == record
+    clock = iter((100.75, 200.75, 300.75, 400.75, 500.75))
+    monkeypatch.setattr("bookmarks.time", SimpleNamespace(time=lambda: next(clock)))
+    assert client.get("/api/progress", params={"path": str(episode)}).json() == {}
+    watch(client, episode, 75.2)
+    record = {"position": 75.2, "duration": 100.0, "finished": False, "updated": 100}
+    assert client.get("/api/progress", params={"path": str(episode)}).json() == {"test phone": record}
     catalog = client.get("/api/catalog").json()
-    office = next(title for title in catalog["titles"] if title["id"] == OFFICE)
     assert all(type(title["added"]) is int for title in catalog["titles"])
-    assert type(office["files"][0]["progress"]["updated"]) is int
-    assert office["files"][0]["progress"] == {key: value for key, value in record.items() if key != "path"}
-    assert catalog["continue"] == [{"titleId": OFFICE, "path": str(episode)}]
+    assert titled(catalog, OFFICE)["files"][0]["progress"] == {"test phone": record}
+    assert mine(catalog, OFFICE) == {
+        "person": "test phone",
+        "state": "watching",
+        "since": 100,
+        "next": str(episode),
+    }
     with sqlite3.connect(config.DATA_DIR / "library.db") as db:
         columns = {row[1]: row[2] for row in db.execute("PRAGMA table_info(progress)")}
         assert columns["updated"] == "INTEGER"
         assert db.execute("SELECT updated, typeof(updated) FROM progress").fetchone() == (100, "integer")
 
-    response = client.post("/api/progress", json={"path": str(episode), "position": 90, "duration": 100})
-    assert response.json()["finished"] is True
-    assert client.get("/api/catalog").json()["continue"] == [{"titleId": OFFICE, "path": str(next_episode)}]
-    response = client.post("/api/progress", json={"path": str(last_episode), "position": 1, "duration": 100})
-    assert response.json()["finished"] is False
-    assert client.get("/api/catalog").json()["continue"] == [
-        {"titleId": TWIN_PEAKS, "path": str(last_episode)},
-        {"titleId": OFFICE, "path": str(next_episode)},
-    ]
-    response = client.post("/api/progress", json={"path": str(last_episode), "position": 100, "duration": 100})
-    assert response.json()["finished"] is True
-    assert client.get("/api/catalog").json()["continue"] == [{"titleId": OFFICE, "path": str(next_episode)}]
-    response = client.post("/api/progress", json={"path": str(episode), "position": 0, "duration": 0})
-    assert response.json()["finished"] is False
-    response = client.request("DELETE", "/api/progress", json={"path": str(episode)})
-    assert response.status_code == 200 and response.json() == {"ok": True}
-    assert client.get("/api/progress", params={"path": str(episode)}).status_code == 404
-    assert client.get("/api/catalog").json()["continue"] == []
+    watch(client, episode, 90)
+    assert mark(client, episode)["finished"] is True
+    assert going_on(client) == [(OFFICE, str(next_episode))]
+    watch(client, last_episode, 1)
+    assert going_on(client) == [(TWIN_PEAKS, str(last_episode)), (OFFICE, str(next_episode))]
+    watch(client, last_episode, 100)
+    assert going_on(client) == [(OFFICE, str(next_episode))]
+    watch(client, episode, 0, 0)
+    assert mark(client, episode)["finished"] is False
 
 
-def test_finished_movie_leaves_continue(client, mock_download_dir):
-    movie = str(mock_download_dir / "tv.mp4")
-    client.post("/api/progress", json={"path": movie, "position": 1, "duration": 100})
-    assert client.get("/api/catalog").json()["continue"] == [{"titleId": "tv.mp4", "path": movie}]
-    client.post("/api/progress", json={"path": movie, "position": 100, "duration": 100})
-    assert client.get("/api/catalog").json()["continue"] == []
-
-
-def test_continue_uses_latest_write_when_timestamps_tie(client, mock_download_dir, monkeypatch):
+def test_the_latest_write_goes_first_when_timestamps_tie(client, mock_download_dir, monkeypatch):
     root = mock_download_dir / "ties"
     root.mkdir()
     monkeypatch.setattr(config, "DOWNLOAD_DIR", root)
-    monkeypatch.setattr("library.time", SimpleNamespace(time=lambda: 1000.75))
+    monkeypatch.setattr("bookmarks.time", SimpleNamespace(time=lambda: 1000.75))
     for name in ("Alpha", "Zulu"):
         folder = root / name
         folder.mkdir()
         for episode in (1, 2, 3):
             (folder / f"{name}.S01E{episode:02}.mkv").write_bytes(b"episode")
-    alpha1 = str(root / "Alpha" / "Alpha.S01E01.mkv")
-    alpha2 = str(root / "Alpha" / "Alpha.S01E02.mkv")
-    alpha3 = str(root / "Alpha" / "Alpha.S01E03.mkv")
-    zulu1 = str(root / "Zulu" / "Zulu.S01E01.mkv")
+    alpha = [str(root / "Alpha" / f"Alpha.S01E0{episode}.mkv") for episode in (1, 2, 3)]
+    for path, position, following in ((alpha[1], 10, 1), (alpha[0], 10, 0), (alpha[1], 10, 1), (alpha[1], 90, 2)):
+        watch(client, path, position)
+        assert going_on(client) == [("Alpha", alpha[following])]
 
-    def play(path, position=10):
-        response = client.post("/api/progress", json={"path": path, "position": position, "duration": 100})
-        assert response.status_code == 200
 
-    play(alpha2)
-    play(zulu1)
-    assert client.get("/api/catalog").json()["continue"] == [
-        {"titleId": "Zulu", "path": zulu1},
-        {"titleId": "Alpha", "path": alpha2},
-    ]
-    play(alpha1)
-    assert client.get("/api/catalog").json()["continue"] == [
-        {"titleId": "Alpha", "path": alpha1},
-        {"titleId": "Zulu", "path": zulu1},
-    ]
-    play(alpha2)
-    expected = [{"titleId": "Alpha", "path": alpha2}, {"titleId": "Zulu", "path": zulu1}]
-    assert client.get("/api/catalog").json()["continue"] == expected
-    assert client.get("/api/catalog").json()["continue"] == expected
-    play(alpha2, position=90)
-    assert client.get("/api/catalog").json()["continue"] == [
-        {"titleId": "Alpha", "path": alpha3},
-        {"titleId": "Zulu", "path": zulu1},
-    ]
+def test_specials_come_after_the_seasons(client, mock_download_dir, monkeypatch):
+    root = mock_download_dir / "specials"
+    show = root / "Show"
+    show.mkdir(parents=True)
+    monkeypatch.setattr(config, "DOWNLOAD_DIR", root)
+    for name in ("Show.S00E01.mkv", "Show.S01E01.mkv", "Show.S02E01.mkv"):
+        (show / name).write_bytes(b"episode")
+    files = client.get("/api/catalog").json()["titles"][0]["files"]
+    assert [file["season"] for file in files] == [1, 2, 0]
 
 
 @pytest.fixture
@@ -508,7 +486,7 @@ def watch_dir(mock_download_dir, monkeypatch):
     root.mkdir()
     monkeypatch.setattr(config, "DOWNLOAD_DIR", root)
     now = [1000.25]
-    monkeypatch.setattr("library.time", SimpleNamespace(time=lambda: now[0]))
+    monkeypatch.setattr("bookmarks.time", SimpleNamespace(time=lambda: now[0]))
     show = root / "Show.S01"
     show.mkdir()
     for name in ("Show.S01E01.mkv", "Show.S01E02.mkv", "Extras.mkv"):
@@ -526,37 +504,47 @@ def watch_dir(mock_download_dir, monkeypatch):
 
 
 def finish(client, path, duration=100):
-    response = client.post("/api/progress", json={"path": str(path), "position": duration, "duration": duration})
-    assert response.status_code == 200 and response.json()["finished"] is True
+    watch(client, path, duration, duration)
 
 
 def ids(titles):
     return [title["id"] for title in titles]
 
 
-def standing(catalog, shelf=0):
-    """Where the DVDs on a shelf stand, the viewer's own by default."""
-    return {state: catalog["shelves"][shelf][state] for state in ("want", "watching", "watched")}
+def on_disk(catalog):
+    return [title["id"] for title in catalog["titles"] if title["files"]]
+
+
+def standing(catalog, person="test phone"):
+    """How far a person is with the titles that are theirs, latest first."""
+    stands = {
+        title["id"]: stand for title in catalog["titles"] for stand in title["people"] if stand["person"] == person
+    }
+    latest = sorted((id for id in stands if stands[id]["state"]), key=lambda id: -stands[id]["since"])
+    return {state: [id for id in latest if stands[id]["state"] == state] for state in ("want", "watching", "watched")}
+
+
+def mine(catalog, title_id):
+    return titled(catalog, title_id)["people"][0]
 
 
 def titled(catalog, title_id):
     return next(title for title in catalog["titles"] if title["id"] == title_id)
 
 
-def test_a_dvd_moves_along_its_shelf_and_stays_in_the_library(client, watch_dir):
+def test_a_title_from_wanted_to_watched(client, watch_dir):
     library = ["Unseen.2021.mkv", "Busy.S01", "Movie.2020.mkv", "Show.S01"]
     episode1, episode2 = watch_dir.show / "Show.S01E01.mkv", watch_dir.show / "Show.S01E02.mkv"
-    response = client.post("/api/shelf", json={"id": "Unseen.2021.mkv"})
+    response = client.post("/api/bookmark", json={"id": "Unseen.2021.mkv"})
     assert response.status_code == 200
     assert standing(response.json()) == {"want": ["Unseen.2021.mkv"], "watching": [], "watched": []}
-    assert titled(response.json(), "Unseen.2021.mkv")["access"] == "open"
-    # Playing a title puts it on the shelf.
+    # Playing a title makes it one's own.
     finish(client, episode1)
-    client.post("/api/progress", json={"path": str(episode2), "position": 10, "duration": 100})
+    watch(client, episode2)
     catalog = client.get("/api/catalog").json()
-    assert catalog["library"] == library
+    assert ids(catalog["titles"]) == library
     assert standing(catalog) == {"want": ["Unseen.2021.mkv"], "watching": ["Show.S01"], "watched": []}
-    assert catalog["continue"] == [{"titleId": "Show.S01", "path": str(episode2)}]
+    assert mine(catalog, "Show.S01")["next"] == str(episode2)
 
     # The extra does not hold the show back.
     watch_dir.now[0] = 2000.75
@@ -564,38 +552,38 @@ def test_a_dvd_moves_along_its_shelf_and_stays_in_the_library(client, watch_dir)
     watch_dir.now[0] = 1500.5
     finish(client, watch_dir.root / "Movie.2020.mkv")
     catalog = client.get("/api/catalog").json()
-    assert catalog["library"] == library
     assert standing(catalog) == {
         "want": ["Unseen.2021.mkv"],
         "watching": [],
         "watched": ["Show.S01", "Movie.2020.mkv"],
     }
-    assert [titled(catalog, title_id)["watched"] for title_id in library] == [None, None, 1500, 2000]
-    assert catalog["continue"] == []
+    assert [mine(catalog, title_id)["since"] for title_id in library] == [1000, None, 1500, 2000]
+    # Watched, it starts over from the first episode.
+    assert mine(catalog, "Show.S01")["next"] == str(episode1)
 
-    # Off the shelf, and what was watched of it is still known when it goes back.
-    response = client.request("DELETE", "/api/shelf", json={"id": "Show.S01"})
+    # A bookmark taken out takes the places it kept with it.
+    response = client.request("DELETE", "/api/bookmark", json={"id": "Show.S01"})
     assert standing(response.json())["watched"] == ["Movie.2020.mkv"]
-    assert titled(response.json(), "Show.S01")["access"] is None
-    assert standing(client.post("/api/shelf", json={"id": "Show.S01"}).json())["watched"] == ["Show.S01", "Movie.2020.mkv"]
+    assert mine(response.json(), "Show.S01")["state"] is None and mark(client, episode1) is None
+    assert standing(client.post("/api/bookmark", json={"id": "Show.S01"}).json())["want"][0] == "Show.S01"
 
 
 def test_mark_watched_and_unwatched(client, watch_dir):
-    episode1 = watch_dir.show / "Show.S01E01.mkv"
-    client.post("/api/progress", json={"path": str(episode1), "position": 10, "duration": 1320})
+    watch(client, watch_dir.show / "Show.S01E01.mkv", 10, 1320)
     response = client.post("/api/catalog/watched", json={"id": "Show.S01"})
     assert response.status_code == 200
     catalog = response.json()
     assert catalog == client.get("/api/catalog").json()
-    progress = {Path(file["path"]).name: file["progress"] for file in titled(catalog, "Show.S01")["files"]}
+    progress = {
+        Path(file["path"]).name: file["progress"]["test phone"] for file in titled(catalog, "Show.S01")["files"]
+    }
     assert progress["Show.S01E01.mkv"]["position"] == progress["Show.S01E01.mkv"]["duration"] == 1320
     assert all(record["finished"] for record in progress.values())
     assert standing(catalog) == {"want": [], "watching": [], "watched": ["Show.S01"]}
 
     response = client.request("DELETE", "/api/catalog/watched", json={"id": "Show.S01"})
     assert response.status_code == 200
-    show = titled(response.json(), "Show.S01")
-    assert show["watched"] is None and all(file["progress"] is None for file in show["files"])
+    assert all(file["progress"] == {} for file in titled(response.json(), "Show.S01")["files"])
     assert standing(response.json()) == {"want": ["Show.S01"], "watching": [], "watched": []}
 
 
@@ -604,9 +592,8 @@ def test_mark_watched_and_unwatched(client, watch_dir):
     [
         ("POST", "/api/catalog/watched"),
         ("DELETE", "/api/catalog/watched"),
-        ("POST", "/api/shelf"),
-        ("POST", "/api/shelf/together"),
-        ("DELETE", "/api/shelf/together"),
+        ("POST", "/api/bookmark"),
+        ("DELETE", "/api/bookmark"),
     ],
 )
 def test_unknown_titles_are_not_found(client, watch_dir, method, path):
@@ -618,7 +605,7 @@ def delete(client, title_id):
     return client.request("DELETE", "/api/catalog/title", json={"id": title_id})
 
 
-def test_deleting_a_watched_title_keeps_it_on_the_shelf(client, watch_dir):
+def test_deleting_a_watched_title_keeps_it_among_the_watched(client, watch_dir):
     assert client.post("/api/catalog/watched", json={"id": "Show.S01"}).status_code == 200
     watch_dir.now[0] = 1500.25
     finish(client, watch_dir.root / "Movie.2020.mkv")
@@ -642,11 +629,11 @@ def test_deleting_a_watched_title_keeps_it_on_the_shelf(client, watch_dir):
         ]
 
     catalog = client.get("/api/catalog").json()
-    assert catalog["library"] == ["Busy.S01"]
+    assert on_disk(catalog) == ["Busy.S01"]
     assert standing(catalog) == {"want": [], "watching": [], "watched": ["Movie.2020.mkv", "Show.S01"]}
     shelved = titled(catalog, "Show.S01")
-    assert (shelved["title"], shelved["kind"], shelved["added"], shelved["watched"]) == ("Show", "show", 500, 1000)
-    assert shelved["files"] == []
+    assert (shelved["title"], shelved["kind"], shelved["added"], shelved["files"]) == ("Show", "show", 500, [])
+    assert mine(catalog, "Show.S01") == {"person": "test phone", "state": "watched", "since": 1000, "next": None}
     for method in ("POST", "DELETE"):
         assert client.request(method, "/api/catalog/watched", json={"id": "Show.S01"}).status_code == 404
     for title_id in ("Show.S01", "Missing", "../watch", ""):
@@ -656,11 +643,11 @@ def test_deleting_a_watched_title_keeps_it_on_the_shelf(client, watch_dir):
     watch_dir.show.mkdir()
     (watch_dir.show / "Show.S01E01.mkv").write_bytes(b"episode")
     catalog = client.get("/api/catalog").json()
-    assert catalog["library"] == ["Show.S01", "Busy.S01"]
+    assert on_disk(catalog) == ["Show.S01", "Busy.S01"]
     assert standing(catalog) == {"want": ["Show.S01"], "watching": [], "watched": ["Movie.2020.mkv"]}
 
-    # One whose files are gone leaves the shelf for good.
-    catalog = client.request("DELETE", "/api/shelf", json={"id": "Movie.2020.mkv"}).json()
+    # One whose files are gone leaves for good with the last bookmark.
+    catalog = client.request("DELETE", "/api/bookmark", json={"id": "Movie.2020.mkv"}).json()
     assert "Movie.2020.mkv" not in ids(catalog["titles"])
 
 
@@ -679,15 +666,15 @@ def test_a_failed_delete_leaves_the_title_on_disk(client, watch_dir, monkeypatch
     catalog = client.get("/api/catalog").json()
     assert standing(catalog)["watched"] == ["Movie.2020.mkv"]
     movie = titled(catalog, "Movie.2020.mkv")
-    assert len(movie["files"]) == 1 and movie["files"][0]["progress"]["finished"]
+    assert len(movie["files"]) == 1 and movie["files"][0]["progress"]["test phone"]["finished"]
 
 
-def test_shelved_title_keeps_its_match_and_art(client, wrong_match, httpx_mock):
+def test_a_title_that_is_gone_keeps_its_match_and_art(client, wrong_match, httpx_mock):
     finish(client, wrong_match.path)
     assert delete(client, wrong_match.id).status_code == 200
     assert not wrong_match.path.exists()
     catalog = client.get("/api/catalog").json()
-    assert catalog["library"] == [] and standing(catalog)["watched"] == [wrong_match.id]
+    assert on_disk(catalog) == [] and standing(catalog)["watched"] == [wrong_match.id]
     shelved = titled(catalog, wrong_match.id)
     assert (shelved["id"], shelved["tmdbId"], shelved["title"], shelved["poster"]) == (
         wrong_match.id,
@@ -703,7 +690,7 @@ def test_shelved_title_keeps_its_match_and_art(client, wrong_match, httpx_mock):
     assert (shelved["tmdbId"], shelved["files"]) == (42, [])
 
 
-@pytest.mark.parametrize("method", ["GET", "POST", "DELETE"])
+@pytest.mark.parametrize("method", ["GET", "POST"])
 @pytest.mark.parametrize(
     ("name", "status"), [("/etc/passwd", 403), ("missing.mkv", 404), ("not-a-video.txt", 404), ("Movies", 404)]
 )
@@ -712,17 +699,21 @@ def test_progress_requires_existing_library_video(client, mock_download_dir, met
     if method == "GET":
         response = client.get("/api/progress", params={"path": path})
     else:
-        body = {"path": path}
-        if method == "POST":
-            body.update(position=10, duration=100)
-        response = client.request(method, "/api/progress", json=body)
+        body = {"path": path, "position": 10, "duration": 100, "sitting": "one"}
+        response = client.post("/api/progress", json=body)
     assert response.status_code == status
 
 
 @pytest.mark.parametrize(("position", "duration"), [(-1, 100), (1, -100), ("NaN", 100), (1, "Infinity")])
 def test_progress_requires_finite_nonnegative_seconds(client, mock_download_dir, position, duration):
     response = client.post(
-        "/api/progress", json={"path": str(mock_download_dir / "tv.mp4"), "position": position, "duration": duration}
+        "/api/progress",
+        json={
+            "path": str(mock_download_dir / "tv.mp4"),
+            "position": position,
+            "duration": duration,
+            "sitting": "one",
+        },
     )
     assert response.status_code == 422
 
@@ -740,12 +731,12 @@ def test_catalog_capabilities(client, monkeypatch, token):
 
 def test_data_dir_is_read_at_call_time(client, mock_download_dir, monkeypatch, tmp_path):
     path = str(mock_download_dir / "tv.mp4")
-    client.post("/api/progress", json={"path": path, "position": 10, "duration": 100})
+    watch(client, path)
     original = config.DATA_DIR
     monkeypatch.setattr(config, "DATA_DIR", tmp_path / "another-database")
-    assert client.get("/api/progress", params={"path": path}).status_code == 404
+    assert mark(client, path) is None
     monkeypatch.setattr(config, "DATA_DIR", original)
-    assert client.get("/api/progress", params={"path": path}).json()["position"] == 10
+    assert mark(client, path)["position"] == 10
 
 
 def test_subtitle_choice_per_file_falls_back_to_the_titles_latest(client, catalog_dir, monkeypatch):
@@ -753,7 +744,7 @@ def test_subtitle_choice_per_file_falls_back_to_the_titles_latest(client, catalo
     next_episode = catalog_dir / OFFICE / "The.Office.US.S02E02.1080p.BluRay.x265-RARBG.mkv"
     other_title = catalog_dir / TWIN_PEAKS / NAMES[7][0]
     clock = iter((100, 200, 300, 400))
-    monkeypatch.setattr("library.time", SimpleNamespace(time=lambda: next(clock)))
+    monkeypatch.setattr("bookmarks.time", SimpleNamespace(time=lambda: next(clock)))
 
     def choice(path):
         return client.get("/api/subtitle-choice", params={"path": str(path)}).json()
@@ -1045,7 +1036,7 @@ def test_show_details_episode_art_and_old_cache_upgrade(client, one_movie, httpx
             "VALUES (?, 42, 'Matched Show', 2005, 'Show overview', '/poster.jpg', 1000)",
             (episode.name,),
         )
-    client.post("/api/progress", json={"path": str(episode), "position": 5, "duration": 100})
+    watch(client, episode, 5)
     poster = tmdb.art_path(episode.name, "poster")
     poster.parent.mkdir()
     poster.write_bytes(b"old poster")
@@ -1095,8 +1086,7 @@ def test_show_details_episode_art_and_old_cache_upgrade(client, one_movie, httpx
         23,
         True,
     )
-    assert file["progress"]["position"] == 5
-    assert first["continue"] == [{"titleId": episode.name, "path": str(episode)}]
+    assert file["progress"]["test phone"]["position"] == 5 and mine(first, episode.name)["next"] == str(episode)
     art = client.get("/api/art", params={"id": episode.name, "kind": "still", "season": 1, "episode": 1})
     assert art.status_code == 200 and art.content == b"pilot still" and art.headers["content-type"] == "image/jpeg"
     # Even cached season metadata and art cannot expose an episode absent from the title's files.
@@ -1328,40 +1318,34 @@ def test_new_art_failures_are_retried_from_cached_metadata(client, one_movie, ht
     assert len(httpx_mock.get_requests()) == (5 if kind == "still" else 4)
 
 
-def test_shared_records_become_dings(client, watch_dir, device_registry):
+def test_locks_and_hiding_go_and_the_records_stay(client, watch_dir):
     config.DATA_DIR.mkdir()
-    movie, episode = watch_dir.root / "Movie.2020.mkv", watch_dir.show / "Show.S01E01.mkv"
-    # The tables as they were while the house kept one set of records.
+    movie = watch_dir.root / "Movie.2020.mkv"
+    # The tables as they were while a shelf could be locked and hidden.
     with sqlite3.connect(config.DATA_DIR / "library.db") as db:
         db.executescript("""
-            CREATE TABLE progress (path TEXT PRIMARY KEY, position REAL NOT NULL, duration REAL NOT NULL, updated INTEGER NOT NULL);
-            CREATE TABLE subtitle_choices (path TEXT PRIMARY KEY, title_id TEXT NOT NULL, choice TEXT NOT NULL,
-                updated INTEGER NOT NULL);
-            CREATE TABLE watched (title_id TEXT PRIMARY KEY, kind TEXT NOT NULL, added INTEGER NOT NULL, watched INTEGER NOT NULL);
+            CREATE TABLE progress (
+                person TEXT, path TEXT, position REAL NOT NULL, duration REAL NOT NULL, updated INTEGER NOT NULL,
+                PRIMARY KEY (person, path)
+            );
+            CREATE TABLE shelf (
+                person TEXT, title_id TEXT, added INTEGER NOT NULL, access TEXT NOT NULL DEFAULT 'open',
+                PRIMARY KEY (person, title_id)
+            );
+            CREATE TABLE shelf_access (person TEXT PRIMARY KEY, access TEXT NOT NULL);
+            CREATE TABLE together (title_id TEXT PRIMARY KEY);
+            INSERT INTO shelf VALUES ('test phone', 'Movie.2020.mkv', 900, 'hidden'),
+                ('test phone', 'Unseen.2021.mkv', 901, 'open');
+            INSERT INTO shelf_access VALUES ('test phone', 'locked');
         """)
-        db.executemany(
-            "INSERT INTO progress VALUES (?, ?, 100, ?)",
-            [(str(movie), 100, 1001), (str(episode), 5, 1002), ("/elsewhere/Old.mkv", 7, 1003)],
-        )
-        db.execute("INSERT INTO subtitle_choices VALUES (?, 'Movie.2020.mkv', '{\"kind\": \"off\"}', 1001)", (str(movie),))
-        db.execute("INSERT INTO watched VALUES ('Gone.1999.mkv', 'movie', 400, 900)")
-    write_registry(
-        device_registry.path,
-        [(DEVICE_KEY, "ding", True), ("her-key", "sienna", False)],
-        {"ding": "Ding", "sienna": "Tianyi"},
-    )
+        db.execute("INSERT INTO progress VALUES ('test phone', ?, 100, 100, 1001)", (str(movie),))
     for _ in range(2):
         catalog = client.get("/api/catalog").json()
-        assert standing(catalog) == {"want": [], "watching": ["Show.S01"], "watched": ["Movie.2020.mkv", "Gone.1999.mkv"]}
-        assert standing(catalog, 1) == {"want": [], "watching": [], "watched": []}
-        assert catalog["continue"] == [{"titleId": "Show.S01", "path": str(episode)}]
-    assert client.get("/api/subtitle-choice", params={"path": str(movie)}).json()["subtitle"] == {"kind": "off"}
-    her = {"Authorization": "Bearer her-key"}
-    assert client.get("/api/progress", params={"path": str(episode)}, headers=her).status_code == 404
-    assert client.get("/api/subtitle-choice", params={"path": str(movie)}, headers=her).json()["subtitle"] is None
+        assert standing(catalog) == {"want": ["Unseen.2021.mkv"], "watching": [], "watched": ["Movie.2020.mkv"]}
     with sqlite3.connect(config.DATA_DIR / "library.db") as db:
-        assert db.execute("SELECT person, COUNT(*) FROM progress GROUP BY person").fetchall() == [("ding", 3)]
-        assert not db.execute("SELECT name FROM sqlite_master WHERE name LIKE 'shared_%'").fetchall()
+        assert [row[1] for row in db.execute("PRAGMA table_info(shelf)")] == ["person", "title_id", "added"]
+        tables = {name for (name,) in db.execute("SELECT name FROM sqlite_master WHERE type = 'table'")}
+        assert not tables & {"shelf_access", "together"}
 
 
 @pytest.fixture

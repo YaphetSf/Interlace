@@ -84,7 +84,7 @@ class DeviceRegistry:
         return self._devices.get(hashlib.sha256(key.encode()).hexdigest())
 
     def people(self) -> dict[str, str]:
-        """Who has a DVD shelf: the id and the name of every person granted this service, in registry order."""
+        """Who watches here: the id and the name of every person granted this service, in registry order."""
         self.reload()
         return {device.name: device.person for device in self._devices.values() if device.person and device.granted}
 

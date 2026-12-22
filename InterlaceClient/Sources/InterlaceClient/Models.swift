@@ -168,50 +168,35 @@ public struct DiskInfo: Codable, Equatable, Sendable {
     public let percent: Double
 }
 
-/// A title or item this client cannot decode is left out rather than failing the whole catalog.
+/// A title this client cannot decode is left out rather than failing the whole catalog.
 public struct CatalogResponse: Codable, Equatable, Sendable {
-    /// Every title the key's person may see; the ones below are named by id.
+    /// The titles on disk, newest first, then those somebody watched before their files went.
     public let titles: [CatalogTitle]
-    /// The titles on disk, newest first.
-    public let library: [CatalogTitle.ID]
-    /// The person's own shelf first, then the others' that are not hidden.
-    public let shelves: [CatalogShelf]
-    public let continueWatching: [ContinueItem]
-
-    enum CodingKeys: String, CodingKey {
-        case titles, library, shelves
-        case continueWatching = "continue"
-    }
 
     public init(from decoder: any Decoder) throws {
-        let values = try decoder.container(keyedBy: CodingKeys.self)
-        titles = try values.decodeLossy([CatalogTitle].self, forKey: .titles)
-        library = try values.decode([String].self, forKey: .library)
-        shelves = try values.decode([CatalogShelf].self, forKey: .shelves)
-        continueWatching = try values.decodeLossy([ContinueItem].self, forKey: .continueWatching)
+        titles = try decoder.container(keyedBy: CodingKeys.self).decodeLossy([CatalogTitle].self, forKey: .titles)
     }
 }
 
-/// Someone's DVDs by where they are in them, latest first in each.
-public struct CatalogShelf: Codable, Equatable, Identifiable, Sendable {
-    public struct Owner: Codable, Equatable, Identifiable, Sendable {
-        public let id: String
-        public let name: String
+/// How far somebody is with a title.
+public struct CatalogStanding: Codable, Equatable, Sendable {
+    public enum State: String, Codable, Equatable, Sendable {
+        case want, watching, watched
     }
 
-    public let person: Owner
-    /// What its owner lets the others do with everything on it.
-    public let access: CatalogAccess
-    public let want: [CatalogTitle.ID]
-    public let watching: [CatalogTitle.ID]
-    public let watched: [CatalogTitle.ID]
-
-    public var id: Owner.ID { person.id }
+    /// The person's id, the name of their device key.
+    public let person: String
+    /// nil when the title is not theirs.
+    public let state: State?
+    public let since: Int?
+    /// The file they go on with; nil once the files are gone.
+    public let next: CatalogFile.ID?
 }
 
-/// What the owner of a DVD or a shelf lets the others do: open it, only see that it is there, or not even that.
-public enum CatalogAccess: String, Codable, Equatable, Sendable {
-    case open, locked, hidden
+/// Who watched a title together the last time the key's person did, themself alone before that.
+public struct CatalogCompany: Codable, Equatable, Sendable {
+    public let tv: [String]
+    public let device: [String]
 }
 
 public struct CatalogTitle: Codable, Equatable, Identifiable, Sendable {
@@ -233,16 +218,18 @@ public struct CatalogTitle: Codable, Equatable, Identifiable, Sendable {
     public let matched: MatchSource?
     public let cast: [CatalogCastMember]
     public let added: Int
-    /// Who keeps the person out of it, by id. A locked title has only its name, year and poster.
-    public let lockedBy: CatalogShelf.Owner.ID?
-    /// The person's own setting for it; nil when it is not on their shelf.
-    public let access: CatalogAccess?
-    /// The house watches it together, and what one of them watches moves the others along.
-    public let together: Bool
-    /// When the person had finished every movie file or episode; nil while any is not.
-    public let watched: Int?
-    /// None for a title that is gone from the disk, or locked.
+    /// Everyone in the house, in the same order for all.
+    public let people: [CatalogStanding]
+    public let company: CatalogCompany
+    /// Where the caller last watched it.
+    public let screen: CatalogScreen?
+    /// None for a title that is gone from the disk.
     public let files: [CatalogFile]
+}
+
+/// What a title is watched on: the TV, or somebody's own device.
+public enum CatalogScreen: String, Codable, Equatable, Sendable {
+    case tv, device
 }
 
 public struct CatalogCrewMember: Codable, Equatable, Sendable {
@@ -304,7 +291,8 @@ public struct CatalogFile: Codable, Equatable, Identifiable, Sendable {
     public let still: Bool
     public let media: CatalogMedia?
     public let subtitles: [CatalogSubtitle]
-    public let progress: PlaybackProgress?
+    /// Everyone's bookmark in it, by person.
+    public let progress: [String: PlaybackProgress]
 
     public var id: String { path }
 }
@@ -359,7 +347,6 @@ public struct CatalogSubtitle: Codable, Equatable, Identifiable, Sendable {
 }
 
 public struct PlaybackProgress: Codable, Equatable, Sendable {
-    public let path: String?
     public let position: Double
     public let duration: Double
     public let finished: Bool
@@ -419,11 +406,6 @@ public struct SubtitleChoiceRecord: Codable, Equatable, Sendable {
         path = try values.decode(String.self, forKey: .path)
         subtitle = try? values.decodeIfPresent(SubtitleChoice.self, forKey: .subtitle)
     }
-}
-
-public struct ContinueItem: Codable, Equatable, Sendable {
-    public let titleId: String
-    public let path: String
 }
 
 public enum ArtKind: Equatable, Sendable {
@@ -490,13 +472,15 @@ public struct PlayerState: Codable, Equatable, Sendable {
     public let subtitles: [MediaStream]
     public let currentSubtitle: MediaStream?
     public let subtitleEnabled: Bool
+    /// Whose bookmarks move with it.
+    public let people: [String]
 
     public var currentAudioIndex: Int? { currentAudioStream?.index }
     public var currentVideoIndex: Int? { currentVideoStream?.index }
     public var currentSubtitleIndex: Int? { currentSubtitle?.index }
 
     enum CodingKeys: String, CodingKey {
-        case active, title, file, percentage, time, speed, volume, muted, subtitles
+        case active, title, file, percentage, time, speed, volume, muted, subtitles, people
         case playerID = "playerid"
         case totalTime = "totaltime"
         case audioStreams = "audiostreams"
@@ -526,6 +510,7 @@ public struct PlayerState: Codable, Equatable, Sendable {
         currentVideoStream = try Self.current(values, key: .currentVideoStream)
         currentSubtitle = try Self.current(values, key: .currentSubtitle)
         subtitleEnabled = try values.decodeIfPresent(Bool.self, forKey: .subtitleEnabled) ?? false
+        people = try values.decode([String].self, forKey: .people)
     }
 
     private static func current(_ values: KeyedDecodingContainer<CodingKeys>, key: CodingKeys) throws -> MediaStream? {

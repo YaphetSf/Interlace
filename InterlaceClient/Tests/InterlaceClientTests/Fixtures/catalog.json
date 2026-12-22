@@ -18,10 +18,11 @@
       "matched": null,
       "cast": [],
       "added": 1763424000,
-      "lockedBy": null,
-      "access": null,
-      "together": false,
-      "watched": null,
+      "people": [
+        {"person": "ding", "state": null, "since": null, "next": null},
+        {"person": "sienna", "state": null, "since": null, "next": null}
+      ],
+      "company": {"tv": ["ding"], "device": ["ding"]}, "screen": null,
       "files": [
         {
           "path": "/downloads/Unmatched.1080p.mkv",
@@ -37,7 +38,7 @@
           "still": false,
           "media": null,
           "subtitles": [],
-          "progress": null
+          "progress": {}
         }
       ]
     },
@@ -59,10 +60,11 @@
       "matched": "auto",
       "cast": [{"personId": 17419, "name": "Steve Carell", "character": "Michael Scott", "profile": true}],
       "added": 1763251200,
-      "lockedBy": null,
-      "access": "locked",
-      "together": true,
-      "watched": null,
+      "people": [
+        {"person": "ding", "state": "watching", "since": 1763337600, "next": "/downloads/The.Office.US.S02.1080p.BluRay.x265-RARBG/The.Office.US.S02E01.1080p.BluRay.x265-RARBG.mkv"},
+        {"person": "sienna", "state": "want", "since": 1763300000, "next": "/downloads/The.Office.US.S02.1080p.BluRay.x265-RARBG/The.Office.US.S02E01.1080p.BluRay.x265-RARBG.mkv"}
+      ],
+      "company": {"tv": ["ding", "sienna"], "device": ["ding"]}, "screen": "tv",
       "files": [
         {
           "path": "/downloads/The.Office.US.S02.1080p.BluRay.x265-RARBG/The.Office.US.S02E01.1080p.BluRay.x265-RARBG.mkv",
@@ -89,7 +91,9 @@
               "label": "cn"
             }
           ],
-          "progress": {"position": 754.2, "duration": 1320.0, "finished": false, "updated": 1763337600}
+          "progress": {
+            "ding": {"position": 754.2, "duration": 1320.0, "finished": false, "updated": 1763337600}
+          }
         },
         {
           "path": "/downloads/The.Office.US.S02.1080p.BluRay.x265-RARBG/The.Office.US.S02E02.1080p.BluRay.x265-RARBG.mkv",
@@ -105,7 +109,7 @@
           "still": false,
           "media": null,
           "subtitles": [],
-          "progress": null
+          "progress": {}
         }
       ]
     },
@@ -127,62 +131,12 @@
       "matched": "manual",
       "cast": [],
       "added": 1763078400,
-      "lockedBy": null,
-      "access": "open",
-      "together": false,
-      "watched": 1763510400,
+      "people": [
+        {"person": "ding", "state": "watched", "since": 1763510400, "next": null},
+        {"person": "sienna", "state": null, "since": null, "next": null}
+      ],
+      "company": {"tv": ["ding"], "device": ["ding"]}, "screen": null,
       "files": []
-    },
-    {
-      "id": "Locked.2022.1080p.mkv",
-      "kind": "movie",
-      "title": "Locked",
-      "year": 2022,
-      "season": null,
-      "overview": null,
-      "tmdbId": 900001,
-      "poster": true,
-      "backdrop": false,
-      "logo": false,
-      "runtime": null,
-      "certification": null,
-      "genres": [],
-      "crew": [],
-      "matched": "auto",
-      "cast": [],
-      "added": 1763164800,
-      "lockedBy": "sienna",
-      "access": null,
-      "together": false,
-      "watched": null,
-      "files": []
-    }
-  ],
-  "library": [
-    "Unmatched.1080p.mkv",
-    "The.Office.US.S02.1080p.BluRay.x265-RARBG",
-    "Locked.2022.1080p.mkv"
-  ],
-  "shelves": [
-    {
-      "person": {"id": "ding", "name": "Ding"},
-      "access": "open",
-      "want": [],
-      "watching": ["The.Office.US.S02.1080p.BluRay.x265-RARBG"],
-      "watched": ["1917 (2019) [1080p] [BluRay] [5.1] [YTS.MX]"]
-    },
-    {
-      "person": {"id": "sienna", "name": "Tianyi"},
-      "access": "locked",
-      "want": ["Locked.2022.1080p.mkv"],
-      "watching": ["The.Office.US.S02.1080p.BluRay.x265-RARBG"],
-      "watched": []
-    }
-  ],
-  "continue": [
-    {
-      "titleId": "The.Office.US.S02.1080p.BluRay.x265-RARBG",
-      "path": "/downloads/The.Office.US.S02.1080p.BluRay.x265-RARBG/The.Office.US.S02E01.1080p.BluRay.x265-RARBG.mkv"
     }
   ]
 }

@@ -6,5 +6,6 @@
   "videostreams":[{"index":0,"name":"","language":"","codec":"hevc","width":1920,"height":1080}],
   "currentvideostream":{"index":0,"name":"","language":"","codec":"hevc","width":1920,"height":1080},
   "subtitles":[{"index":0,"name":"English","language":"eng"},{"index":1,"name":"Chinese","language":"zho"}],
-  "currentsubtitle":{"index":1,"name":"Chinese","language":"zho"},"subtitleenabled":true
+  "currentsubtitle":{"index":1,"name":"Chinese","language":"zho"},"subtitleenabled":true,
+  "people":["ding","sienna"]
 }
