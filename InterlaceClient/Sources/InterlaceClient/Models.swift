@@ -170,24 +170,48 @@ public struct DiskInfo: Codable, Equatable, Sendable {
 
 /// A title or item this client cannot decode is left out rather than failing the whole catalog.
 public struct CatalogResponse: Codable, Equatable, Sendable {
-    /// Unwatched titles on disk, newest first.
-    public internal(set) var titles: [CatalogTitle]
-    public internal(set) var continueWatching: [ContinueItem]
-    /// Watched titles, latest first; those whose files are gone list none.
-    public internal(set) var watched: [CatalogTitle]
+    /// Every title the key's person may see; the ones below are named by id.
+    public let titles: [CatalogTitle]
+    /// The titles on disk, newest first.
+    public let library: [CatalogTitle.ID]
+    /// The person's own shelf first, then the others' that are not hidden.
+    public let shelves: [CatalogShelf]
+    public let continueWatching: [ContinueItem]
 
     enum CodingKeys: String, CodingKey {
-        case titles
+        case titles, library, shelves
         case continueWatching = "continue"
-        case watched
     }
 
     public init(from decoder: any Decoder) throws {
         let values = try decoder.container(keyedBy: CodingKeys.self)
         titles = try values.decodeLossy([CatalogTitle].self, forKey: .titles)
+        library = try values.decode([String].self, forKey: .library)
+        shelves = try values.decode([CatalogShelf].self, forKey: .shelves)
         continueWatching = try values.decodeLossy([ContinueItem].self, forKey: .continueWatching)
-        watched = try values.decodeLossy([CatalogTitle].self, forKey: .watched)
     }
+}
+
+/// Someone's DVDs by where they are in them, latest first in each.
+public struct CatalogShelf: Codable, Equatable, Identifiable, Sendable {
+    public struct Owner: Codable, Equatable, Identifiable, Sendable {
+        public let id: String
+        public let name: String
+    }
+
+    public let person: Owner
+    /// What its owner lets the others do with everything on it.
+    public let access: CatalogAccess
+    public let want: [CatalogTitle.ID]
+    public let watching: [CatalogTitle.ID]
+    public let watched: [CatalogTitle.ID]
+
+    public var id: Owner.ID { person.id }
+}
+
+/// What the owner of a DVD or a shelf lets the others do: open it, only see that it is there, or not even that.
+public enum CatalogAccess: String, Codable, Equatable, Sendable {
+    case open, locked, hidden
 }
 
 public struct CatalogTitle: Codable, Equatable, Identifiable, Sendable {
@@ -207,9 +231,16 @@ public struct CatalogTitle: Codable, Equatable, Identifiable, Sendable {
     public let matched: MatchSource?
     public let cast: [CatalogCastMember]
     public let added: Int
-    /// When every movie file or episode was finished; nil while any is not.
-    public internal(set) var watched: Int?
-    public internal(set) var files: [CatalogFile]
+    /// Who keeps the person out of it, by id. A locked title has only its name, year and poster.
+    public let lockedBy: CatalogShelf.Owner.ID?
+    /// The person's own setting for it; nil when it is not on their shelf.
+    public let access: CatalogAccess?
+    /// The house watches it together, and what one of them watches moves the others along.
+    public let together: Bool
+    /// When the person had finished every movie file or episode; nil while any is not.
+    public let watched: Int?
+    /// None for a title that is gone from the disk, or locked.
+    public let files: [CatalogFile]
 }
 
 public struct CatalogCrewMember: Codable, Equatable, Sendable {
@@ -271,7 +302,7 @@ public struct CatalogFile: Codable, Equatable, Identifiable, Sendable {
     public let still: Bool
     public let media: CatalogMedia?
     public let subtitles: [CatalogSubtitle]
-    public internal(set) var progress: PlaybackProgress?
+    public let progress: PlaybackProgress?
 
     public var id: String { path }
 }

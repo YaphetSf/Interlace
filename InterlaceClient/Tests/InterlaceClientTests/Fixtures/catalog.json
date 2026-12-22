@@ -17,6 +17,9 @@
       "matched": null,
       "cast": [],
       "added": 1763424000,
+      "lockedBy": null,
+      "access": null,
+      "together": false,
       "watched": null,
       "files": [
         {
@@ -54,6 +57,9 @@
       "matched": "auto",
       "cast": [{"personId": 17419, "name": "Steve Carell", "character": "Michael Scott", "profile": true}],
       "added": 1763251200,
+      "lockedBy": null,
+      "access": "locked",
+      "together": true,
       "watched": null,
       "files": [
         {
@@ -100,15 +106,7 @@
           "progress": null
         }
       ]
-    }
-  ],
-  "continue": [
-    {
-      "titleId": "The.Office.US.S02.1080p.BluRay.x265-RARBG",
-      "path": "/downloads/The.Office.US.S02.1080p.BluRay.x265-RARBG/The.Office.US.S02E01.1080p.BluRay.x265-RARBG.mkv"
-    }
-  ],
-  "watched": [
+    },
     {
       "id": "1917 (2019) [1080p] [BluRay] [5.1] [YTS.MX]",
       "kind": "movie",
@@ -123,11 +121,64 @@
       "certification": null,
       "genres": [],
       "crew": [],
-      "matched": "auto",
+      "matched": "manual",
       "cast": [],
       "added": 1763078400,
+      "lockedBy": null,
+      "access": "open",
+      "together": false,
       "watched": 1763510400,
       "files": []
+    },
+    {
+      "id": "Locked.2022.1080p.mkv",
+      "kind": "movie",
+      "title": "Locked",
+      "year": 2022,
+      "overview": null,
+      "tmdbId": 900001,
+      "poster": true,
+      "backdrop": false,
+      "logo": false,
+      "runtime": null,
+      "certification": null,
+      "genres": [],
+      "crew": [],
+      "matched": "auto",
+      "cast": [],
+      "added": 1763164800,
+      "lockedBy": "sienna",
+      "access": null,
+      "together": false,
+      "watched": null,
+      "files": []
+    }
+  ],
+  "library": [
+    "Unmatched.1080p.mkv",
+    "The.Office.US.S02.1080p.BluRay.x265-RARBG",
+    "Locked.2022.1080p.mkv"
+  ],
+  "shelves": [
+    {
+      "person": {"id": "ding", "name": "Ding"},
+      "access": "open",
+      "want": [],
+      "watching": ["The.Office.US.S02.1080p.BluRay.x265-RARBG"],
+      "watched": ["1917 (2019) [1080p] [BluRay] [5.1] [YTS.MX]"]
+    },
+    {
+      "person": {"id": "sienna", "name": "Tianyi"},
+      "access": "locked",
+      "want": ["Locked.2022.1080p.mkv"],
+      "watching": ["The.Office.US.S02.1080p.BluRay.x265-RARBG"],
+      "watched": []
+    }
+  ],
+  "continue": [
+    {
+      "titleId": "The.Office.US.S02.1080p.BluRay.x265-RARBG",
+      "path": "/downloads/The.Office.US.S02.1080p.BluRay.x265-RARBG/The.Office.US.S02E01.1080p.BluRay.x265-RARBG.mkv"
     }
   ]
 }

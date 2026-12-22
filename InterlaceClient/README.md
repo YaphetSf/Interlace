@@ -25,11 +25,8 @@ call its `HTTPTransport.perform(_:)`, and send the encoded `InterlaceResponse`
 back. Requests contain no endpoint; the phone supplies its own.
 Transports return non-2xx statuses unchanged; the client maps them to typed errors.
 
-`catalog()` and `art(titleID:kind:)` fetch titles and images; `progress(path:)`, `saveProgress(path:position:duration:)`, and `clearProgress(path:)` manage playback progress. `markWatched(titleID:)` and `markUnwatched(titleID:)` finish or clear a whole title; `deleteTitle(titleID:)` deletes its files. `subtitleChoice(path:)` and `saveSubtitleChoice(path:choice:)` read and store the subtitle picked for a file.
-`CatalogResponse` takes edits named after those calls: `deleteTitle(titleID:)`, `deleteLibraryItem(path:)`,
-`markWatched(titleID:at:)`, `markUnwatched(titleID:)`, and `replace(_:)` for the title a match returns. Each lists
-the catalog as the server will once its call has succeeded, so an app shows the change at once and lets its next
-read confirm it.
+`catalog()` and `art(titleID:kind:)` fetch titles and images; `progress(path:)`, `saveProgress(path:position:duration:)`, and `clearProgress(path:)` manage playback progress. `markWatched(titleID:)` and `markUnwatched(titleID:)` finish or clear a whole title; `deleteTitle(titleID:)` deletes its files. `putOnShelf(titleID:)`, `takeOffShelf(titleID:)`, `setAccess(_:titleID:)` and `setTogether(_:titleID:)` keep the shelf of the person whose key it is. `subtitleChoice(path:)` and `saveSubtitleChoice(path:choice:)` read and store the subtitle picked for a file.
+Every call that changes the catalog returns the new one, so an app shows it without reading again.
 `HTTPTransport.fileRequest(path:)` builds an authenticated request for file streaming.
 Only `HTTPTransport` streams files; a watch relay cannot.
 

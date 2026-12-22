@@ -17,7 +17,8 @@ import Testing
     try await client.removeDownload(gid: "0123456789abcdef")
     _ = try await client.library()
     _ = try await client.library(path: "Series/Season 1 & extras")
-    try await client.deleteLibraryItem(path: "/downloads/Series/Episode.mkv")
+    let catalog = try decodeFixture("catalog", as: CatalogResponse.self)
+    #expect(try await client.deleteLibraryItem(path: "/downloads/Series/Episode.mkv") == catalog)
     #expect(try await client.thumbnail(path: "/downloads/Film & Cut.mkv") == Data([0xFF, 0xD8, 0xFF, 0xD9]))
     try await client.play(path: "/downloads/Series/Episode.mkv")
     try await client.stream(url: "https://example.test/watch?v=1", quality: .compatible)
@@ -52,12 +53,17 @@ import Testing
     #expect(try await client.searchMatches(titleID: matchTitleID, query: "Unmatched 2003") == candidates)
     #expect(try await client.searchMatches(titleID: matchTitleID) == candidates)
     #expect(try await client.candidatePoster(titleID: matchTitleID, tmdbID: 10491) == Data([0xFF, 0xD8, 0xFF, 0xD9]))
-    let matchedTitle = try decodeFixture("catalog-match", as: CatalogTitle.self)
-    #expect(try await client.setMatch(titleID: matchTitleID, tmdbID: 10491) == matchedTitle)
-    #expect(try await client.clearMatch(titleID: matchTitleID) == matchedTitle)
-    try await client.markWatched(titleID: matchTitleID)
-    try await client.markUnwatched(titleID: matchTitleID)
-    try await client.deleteTitle(titleID: matchTitleID)
+    #expect(try await client.setMatch(titleID: matchTitleID, tmdbID: 10491) == catalog)
+    #expect(try await client.clearMatch(titleID: matchTitleID) == catalog)
+    #expect(try await client.markWatched(titleID: matchTitleID) == catalog)
+    #expect(try await client.markUnwatched(titleID: matchTitleID) == catalog)
+    #expect(try await client.deleteTitle(titleID: matchTitleID) == catalog)
+    #expect(try await client.putOnShelf(titleID: matchTitleID) == catalog)
+    #expect(try await client.takeOffShelf(titleID: matchTitleID) == catalog)
+    #expect(try await client.setAccess(.hidden, titleID: matchTitleID) == catalog)
+    #expect(try await client.setAccess(.locked, titleID: nil) == catalog)
+    #expect(try await client.setTogether(true, titleID: matchTitleID) == catalog)
+    #expect(try await client.setTogether(false, titleID: matchTitleID) == catalog)
     let progressPath = "/downloads/The.Office.US.S02.1080p.BluRay.x265-RARBG/The.Office.US.S02E01.1080p.BluRay.x265-RARBG.mkv"
     let progress = try decodeFixture("progress", as: PlaybackProgress.self)
     #expect(try await client.progress(path: progressPath) == progress)
@@ -128,6 +134,12 @@ import Testing
         .init(method: .post, path: "/api/catalog/watched", json: #"{"id":"\#(matchTitleID)"}"#),
         .init(method: .delete, path: "/api/catalog/watched", json: #"{"id":"\#(matchTitleID)"}"#),
         .init(method: .delete, path: "/api/catalog/title", json: #"{"id":"\#(matchTitleID)"}"#),
+        .init(method: .post, path: "/api/shelf", json: #"{"id":"\#(matchTitleID)"}"#),
+        .init(method: .delete, path: "/api/shelf", json: #"{"id":"\#(matchTitleID)"}"#),
+        .init(method: .post, path: "/api/shelf/access", json: #"{"access":"hidden","id":"\#(matchTitleID)"}"#),
+        .init(method: .post, path: "/api/shelf/access", json: #"{"access":"locked"}"#),
+        .init(method: .post, path: "/api/shelf/together", json: #"{"id":"\#(matchTitleID)"}"#),
+        .init(method: .delete, path: "/api/shelf/together", json: #"{"id":"\#(matchTitleID)"}"#),
         .init(method: .get, path: "/api/progress", query: [.init(name: "path", value: progressPath)]),
         .init(method: .post, path: "/api/progress", json: #"{"path":"\#(progressPath)","position":754.2,"duration":1320.0}"#),
         .init(method: .delete, path: "/api/progress", json: #"{"path":"\#(progressPath)"}"#),

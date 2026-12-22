@@ -32,7 +32,7 @@ import Testing
 
 @Test func catalogFixtureDecodesEveryField() throws {
     let catalog = try decodeFixture("catalog", as: CatalogResponse.self)
-    #expect(catalog.titles.count == 2)
+    #expect(catalog.titles.count == 4)
     let movie = catalog.titles[0]
     #expect(movie.id == "Unmatched.1080p.mkv" && movie.kind == .movie && movie.title == "Unmatched")
     #expect(movie.year == nil && movie.overview == nil && movie.tmdbId == nil && movie.matched == nil)
@@ -103,10 +103,19 @@ import Testing
     #expect(catalog.continueWatching.count == 1)
     let item = try #require(catalog.continueWatching.first)
     #expect(item.titleId == showID && item.path == episodePath)
-    #expect(catalog.watched.count == 1)
-    let watched = try #require(catalog.watched.first)
+    #expect(catalog.library == [movie.id, show.id, "Locked.2022.1080p.mkv"])
+    #expect(movie.lockedBy == nil && movie.access == nil && !movie.together)
+    #expect(show.lockedBy == nil && show.access == .locked && show.together)
+    let watched = catalog.titles[2]
     #expect(watched.id == "1917 (2019) [1080p] [BluRay] [5.1] [YTS.MX]" && watched.title == "1917")
     #expect(watched.watched == 1763510400 && watched.added == 1763078400 && watched.files.isEmpty)
+    #expect(watched.matched == .manual && watched.access == .open)
+    let locked = catalog.titles[3]
+    #expect(locked.lockedBy == "sienna" && locked.access == nil && locked.poster && locked.files.isEmpty)
+    #expect(catalog.shelves.map(\.person.name) == ["Ding", "Tianyi"] && catalog.shelves.map(\.id) == ["ding", "sienna"])
+    #expect(catalog.shelves.map(\.access) == [.open, .locked])
+    let shelf = catalog.shelves[0]
+    #expect(shelf.want.isEmpty && shelf.watching == [show.id] && shelf.watched == [watched.id])
 
     let encoded = try JSONEncoder().encode(catalog)
     let json = try #require(JSONSerialization.jsonObject(with: encoded) as? [String: Any])
@@ -181,14 +190,13 @@ func catalogMediaDecodesHDRAndStreamMetadata(rawValue: String, hdr: HDRFormat) t
     titles[1] = show
     var broken = titles[0]
     broken["added"] = "yesterday"
-    json["titles"] = [broken] + titles
-    json["watched"] = (json["watched"] as? [Any] ?? []) + [["id": "half a title"]]
+    json["titles"] = [broken] + titles + [["id": "half a title"]]
     json["continue"] = (json["continue"] as? [Any] ?? []) + [["titleId": 7]]
     let catalog = try JSONDecoder().decode(CatalogResponse.self, from: JSONSerialization.data(withJSONObject: json))
-    #expect(catalog.titles.map(\.id) == ["Unmatched.1080p.mkv", "The.Office.US.S02.1080p.BluRay.x265-RARBG"])
+    #expect(catalog.titles.map(\.id) == titles.map { $0["id"] as? String })
     let decoded = catalog.titles[1]
     #expect(decoded.kind == .other && decoded.matched == .other && decoded.files[0].media?.video.hdr == .other)
-    #expect(catalog.watched.count == 1 && catalog.continueWatching.count == 1)
+    #expect(catalog.continueWatching.count == 1)
 }
 
 @Test func capabilitiesLeaveOutStreamQualitiesThisClientCannotRequest() throws {
@@ -216,20 +224,6 @@ func catalogMediaDecodesHDRAndStreamMetadata(rawValue: String, hdr: HDRFormat) t
     let encodedCandidates = try JSONEncoder().encode(candidates)
     let candidateJSON = try #require(JSONSerialization.jsonObject(with: encodedCandidates) as? [[String: Any]])
     #expect(candidateJSON[0]["tmdbId"] != nil && candidateJSON[0]["tmdbID"] == nil)
-
-    let title = try decodeFixture("catalog-match", as: CatalogTitle.self)
-    #expect(title.id == "Unmatched.1080p.mkv" && title.kind == .movie)
-    #expect(title.tmdbId == 10491 && title.matched == .manual)
-    #expect(title.poster && title.backdrop && !title.logo)
-    let director = try #require(title.crew.first)
-    #expect(director.personId == 10980 && director.name == "Jesse Vail")
-    #expect(director.job == "Director" && !director.profile)
-    let lead = try #require(title.cast.first)
-    #expect(lead.personId == 54321 && lead.character == "The Champion" && !lead.profile)
-    let encodedTitle = try JSONEncoder().encode(title)
-    let titleJSON = try #require(JSONSerialization.jsonObject(with: encodedTitle) as? [String: Any])
-    #expect(titleJSON["matched"] as? String == "manual")
-    #expect(try JSONDecoder().decode(CatalogTitle.self, from: encodedTitle) == title)
 }
 
 @Test func progressFixtureIncludesItsPathAndServerTimestamp() throws {

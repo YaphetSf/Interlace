@@ -75,7 +75,7 @@ public struct InterlaceClient: Sendable {
     }
 
     @discardableResult
-    public func deleteLibraryItem(path: String) async throws -> OperationResponse {
+    public func deleteLibraryItem(path: String) async throws -> CatalogResponse {
         try await send(json("/api/library", method: .delete, body: PathRequest(path: path)))
     }
 
@@ -122,31 +122,55 @@ public struct InterlaceClient: Sendable {
     }
 
     @discardableResult
-    public func setMatch(titleID: String, tmdbID: Int) async throws -> CatalogTitle {
+    public func setMatch(titleID: String, tmdbID: Int) async throws -> CatalogResponse {
         try await send(json("/api/catalog/match", body: MatchRequest(id: titleID, tmdbId: tmdbID)))
     }
 
     @discardableResult
-    public func clearMatch(titleID: String) async throws -> CatalogTitle {
+    public func clearMatch(titleID: String) async throws -> CatalogResponse {
         try await send(json("/api/catalog/match", method: .delete, body: TitleRequest(id: titleID)))
     }
 
-    /// Finishes every file of a title on disk.
+    /// Finishes every file of a title on disk, for the key's person.
     @discardableResult
-    public func markWatched(titleID: String) async throws -> OperationResponse {
+    public func markWatched(titleID: String) async throws -> CatalogResponse {
         try await send(json("/api/catalog/watched", body: TitleRequest(id: titleID)))
     }
 
-    /// Clears the progress of every file of a title on disk.
+    /// Clears the person's progress in every file of a title on disk.
     @discardableResult
-    public func markUnwatched(titleID: String) async throws -> OperationResponse {
+    public func markUnwatched(titleID: String) async throws -> CatalogResponse {
         try await send(json("/api/catalog/watched", method: .delete, body: TitleRequest(id: titleID)))
     }
 
-    /// Deletes a title's files; a watched title stays in `CatalogResponse.watched`.
+    /// Deletes a title's files; it stays on the shelf of everyone who had finished it.
     @discardableResult
-    public func deleteTitle(titleID: String) async throws -> OperationResponse {
+    public func deleteTitle(titleID: String) async throws -> CatalogResponse {
         try await send(json("/api/catalog/title", method: .delete, body: TitleRequest(id: titleID)))
+    }
+
+    /// Puts a title on the person's own shelf.
+    @discardableResult
+    public func putOnShelf(titleID: String) async throws -> CatalogResponse {
+        try await send(json("/api/shelf", body: TitleRequest(id: titleID)))
+    }
+
+    /// Takes a title off the person's own shelf; their progress stays.
+    @discardableResult
+    public func takeOffShelf(titleID: String) async throws -> CatalogResponse {
+        try await send(json("/api/shelf", method: .delete, body: TitleRequest(id: titleID)))
+    }
+
+    /// What the others may do with one title on the person's own shelf, or with the whole shelf for nil.
+    @discardableResult
+    public func setAccess(_ access: CatalogAccess, titleID: String?) async throws -> CatalogResponse {
+        try await send(json("/api/shelf/access", body: AccessRequest(id: titleID, access: access)))
+    }
+
+    /// Starts or ends watching a title together; starting puts it on everyone's shelf.
+    @discardableResult
+    public func setTogether(_ together: Bool, titleID: String) async throws -> CatalogResponse {
+        try await send(json("/api/shelf/together", method: together ? .post : .delete, body: TitleRequest(id: titleID)))
     }
 
     public func progress(path: String) async throws -> PlaybackProgress? {
@@ -341,6 +365,7 @@ private struct URIRequest: Encodable { let uri: String }
 private struct PathRequest: Encodable { let path: String }
 private struct MatchRequest: Encodable { let id: String; let tmdbId: Int }
 private struct TitleRequest: Encodable { let id: String }
+private struct AccessRequest: Encodable { let id: String?; let access: CatalogAccess }
 private struct ProgressRequest: Encodable { let path: String; let position: Double; let duration: Double }
 private struct SubtitleChoiceRequest: Encodable { let path: String; let subtitle: SubtitleChoice }
 private struct StreamRequest: Encodable { let url: String; let quality: StreamQuality }
