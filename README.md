@@ -74,7 +74,7 @@ and seeking depend on Kodi's handling of the live Matroska stream. Use
 
 | Component | Technology |
 |---|---|
-| Backend | FastAPI + httpx (Python ≥ 3.12) |
+| Backend | FastAPI + httpx (Python 3.14) |
 | Services | aria2 and interlace as systemd user services |
 | Client | Incandenza via the `InterlaceClient/` Swift package |
 
@@ -145,8 +145,6 @@ curl -H "Authorization: Bearer $INCANDENZA_KEY" http://<lan-ip>:8000/api/status
 | `STREAM_RESOLVE_TIMEOUT` | website URL resolution timeout in seconds |
 | `STREAM_USER_AGENT` | browser User-Agent used when resolving website videos |
 | `STREAM_COOKIES_FILE` | optional Netscape cookies file for authenticated sites |
-| `FFMPEG_PATH` | optional ffmpeg override; defaults to the bundled binary |
-| `FFMPEG_RUNTIME_DIR` | local no-root ffmpeg runtime directory |
 | `STREAM_RELAY_BASE_URL` | loopback URL Kodi uses to reach Interlace's local stream relay (default `http://127.0.0.1:8000`) |
 | `STREAM_RELAY_TTL` | seconds an unused relay URL remains valid |
 | `STREAM_RELAY_INITIAL_BUFFER` | seconds of initial high-quality stream buffer |
@@ -165,60 +163,21 @@ curl -H "Authorization: Bearer $INCANDENZA_KEY" http://<lan-ip>:8000/api/status
 | `npm run test:client` | Run the `InterlaceClient` Swift tests (macOS) |
 | `npm run ci` | lint + test |
 | `npm run restart` | doctor → restart aria2, backend and Kodi |
-| `npm run start` | same as restart |
 
 ## Running as systemd user services
 
-`~/.config/systemd/user/aria2.service`:
-
-```ini
-[Unit]
-Description=aria2 download daemon
-After=network-online.target
-Wants=network-online.target
-
-[Service]
-ExecStart=/usr/bin/aria2c --conf-path=%h/.aria2/aria2.conf
-Restart=on-failure
-RestartSec=5
-StandardOutput=null
-StandardError=null
-NoNewPrivileges=yes
-PrivateTmp=yes
-MemoryMax=1G
-RestrictAddressFamilies=AF_INET AF_INET6
-
-[Install]
-WantedBy=default.target
-```
-
-`~/.config/systemd/user/interlace.service`:
-
-```ini
-[Unit]
-Description=Interlace media API
-After=network-online.target aria2.service
-Wants=network-online.target
-
-[Service]
-WorkingDirectory=%h/Interlace/backend
-ExecStart=%h/Interlace/backend/.venv/bin/python -m uvicorn app:app --host 0.0.0.0 --port 8000 --timeout-graceful-shutdown 2
-Restart=on-failure
-RestartSec=5
-NoNewPrivileges=yes
-PrivateTmp=yes
-MemoryMax=512M
-RestrictAddressFamilies=AF_INET AF_INET6 AF_UNIX
-
-[Install]
-WantedBy=default.target
-```
+The units are `systemd/aria2.service` and `systemd/interlace.service`. `sudo apt install ffmpeg nodejs aria2` brings
+what they call.
 
 ```bash
+cp systemd/aria2.service systemd/interlace.service ~/.config/systemd/user/
 systemctl --user daemon-reload
 systemctl --user enable --now aria2.service interlace.service
 loginctl enable-linger "$USER"
 ```
+
+After that `scripts/deploy.sh`, run on the Mac after a push, brings the box to what `main` holds and installs what
+`backend/uv.lock` says.
 
 ### aria2 daemon
 
@@ -480,12 +439,7 @@ The subtitle a person picked for a file, with the same `path` rules as progress.
   something else plays
 - `POST /api/stream` — resolve and play a public HTTP(S) media or website URL
 
-For 720p/1080p website streams, install ffmpeg system-wide or create the local
-runtime without root access:
-
-```bash
-bash scripts/install-ffmpeg-runtime.sh
-```
+720p/1080p website streams need `ffmpeg`.
 
 #### Bilibili login cookies
 
@@ -578,9 +532,8 @@ grep hdmi ~/.local/state/wireplumber/default-routes
 
 ## Black screen / Kodi has no video output
 
-RPC checks can all pass while the TV shows nothing, so `npm run doctor`'s **Display & Kodi
-Video Output** section reads the kernel's DRM connectors and Kodi's log instead. Restart Kodi
-with `systemctl --user restart interlace-kodi-desktop`. Full checklist: SERVER.md.
+RPC checks can all pass while the TV shows nothing. Restart Kodi with
+`systemctl --user restart interlace-kodi-desktop`. Full checklist: SERVER.md.
 
 ## Known limitations
 

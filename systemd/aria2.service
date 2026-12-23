@@ -1,0 +1,18 @@
+[Unit]
+Description=aria2 download daemon
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+ExecStart=/usr/bin/aria2c --conf-path=%h/.aria2/aria2.conf
+Restart=on-failure
+RestartSec=5
+StandardOutput=null
+StandardError=null
+NoNewPrivileges=yes
+PrivateTmp=yes
+MemoryMax=1G
+RestrictAddressFamilies=AF_INET AF_INET6
+
+[Install]
+WantedBy=default.target

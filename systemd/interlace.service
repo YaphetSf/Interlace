@@ -1,0 +1,18 @@
+[Unit]
+Description=Interlace media API
+After=network-online.target aria2.service
+Wants=network-online.target
+
+[Service]
+WorkingDirectory=%h/Interlace/backend
+ExecStart=%h/Interlace/backend/.venv/bin/python -m uvicorn app:app --host 0.0.0.0 --port 8000 --timeout-graceful-shutdown 2
+Restart=on-failure
+RestartSec=5
+NoNewPrivileges=yes
+PrivateTmp=yes
+# yt-dlp, node and ffmpeg run in here too.
+MemoryMax=1G
+RestrictAddressFamilies=AF_INET AF_INET6 AF_UNIX
+
+[Install]
+WantedBy=default.target

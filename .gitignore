@@ -23,6 +23,5 @@ venv/
 # Xcode / macOS development
 *.xcuserstate
 xcuserdata/
-backend/.runtime/
 
 backend/.secrets/

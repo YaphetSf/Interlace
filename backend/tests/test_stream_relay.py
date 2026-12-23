@@ -124,7 +124,6 @@ async def test_active_relay_does_not_expire(monkeypatch):
         {},
     )
     stream_relay._active_relays.add("active")
-    monkeypatch.setattr(stream_relay.config, "FFMPEG_PATH", "/missing/ffmpeg")
     monkeypatch.setattr(stream_relay.shutil, "which", lambda _: None)
 
     with pytest.raises(StreamRelayError, match="ffmpeg was not found"):

@@ -1,10 +1,8 @@
 import asyncio
-import os
 import secrets
 import shutil
 import time
 from collections.abc import AsyncIterator
-from pathlib import Path
 
 import config
 
@@ -154,21 +152,9 @@ async def relay_stream(token: str) -> AsyncIterator[bytes]:
         raise StreamRelayError("Stream relay has expired")
     _active_relays.add(token)
 
-    env = None
-    if config.FFMPEG_PATH:
-        executable = shutil.which(config.FFMPEG_PATH)
-    else:
-        executable = shutil.which("ffmpeg")
-        runtime_dir = config.FFMPEG_RUNTIME_DIR
-        runtime_executable = runtime_dir / "usr" / "bin" / "ffmpeg"
-        if executable is None and runtime_executable.is_file():
-            executable = str(runtime_executable)
-            runtime_lib = runtime_dir / "usr" / "lib" / "x86_64-linux-gnu"
-            env = os.environ.copy()
-            env["LD_LIBRARY_PATH"] = str(runtime_lib)
-            env["PATH"] = f"{Path(executable).parent}:{env.get('PATH', '')}"
+    executable = shutil.which("ffmpeg")
     if executable is None:
-        raise StreamRelayError("ffmpeg was not found; run scripts/install-ffmpeg-runtime.sh")
+        raise StreamRelayError("ffmpeg was not found")
 
     gate = _relay_gates.get(token)
     if gate is None:
@@ -179,7 +165,6 @@ async def relay_stream(token: str) -> AsyncIterator[bytes]:
         *command,
         stdout=asyncio.subprocess.PIPE,
         stderr=asyncio.subprocess.PIPE,
-        env=env,
     )
     try:
         while chunk := await process.stdout.read(64 * 1024):
