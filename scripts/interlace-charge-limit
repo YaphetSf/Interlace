@@ -1,0 +1,15 @@
+#!/usr/bin/env bash
+# Writes the battery's charge limit to the SMC, and again whenever the SMC has dropped it.
+set -euo pipefail
+
+limit=$1
+threshold=/sys/class/power_supply/macsmc-battery/charge_control_end_threshold
+
+while true; do
+    now=$(<"$threshold")
+    if [[ $now != "$limit" ]]; then
+        echo "The limit was $now, now $limit"
+        echo "$limit" > "$threshold"
+    fi
+    sleep 60
+done

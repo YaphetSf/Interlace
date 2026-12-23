@@ -46,7 +46,8 @@ Kodi 获取的 `GET` / `HEAD /api/stream/relay/{token}` 不需要设备密钥，
 
 - **显示管理器只能是 gdm**：自动登录 `ding` 写在 `/etc/gdm3/custom.conf`，Kodi 跟着 GNOME 会话起来。debconf 的 `shared/default-x-display-manager` 钉在 `gdm3`，机器上不装别的显示管理器。
   - 起因：2026-05-26 试装过 lightdm，debconf 一直记着它。2026-12-05 unattended-upgrade 升级 gdm3 时，安装脚本按这条记录把 `display-manager.service` 指向了 lightdm；12-07 04:30 定时重启后停在 lightdm 登录界面，Kodi 没起来，也没有任何东西报错。12-07 切回 gdm 并卸掉 lightdm。Incandenza hub 现在会在登记过的端口连续两次检查都不在时推送提醒。
-- **充电上限 80%**：`/etc/udev/rules.d/90-interlace-charge-limit.rules` 在 `macsmc-battery` 出现时往 `charge_control_end_threshold` 写 80（7.3 内核起才有这个接口，SMC 接受 1–100）。电池过了 1000 次循环，健康度 78.5%（2026-12-07，1047 次），一直插着电停在高电量最伤电池。高于上限时 SMC 只停充，不放电，所以 hub 的掉电告警不会误报。安装：`sudo scripts/install-charge-limit.sh`（`LIMIT=` 可改）。
+- **充电上限 80%**：`interlace-charge-limit.service`（`scripts/interlace-charge-limit`，装在 `/usr/local/libexec/`）每分钟看一次 `macsmc-battery` 的 `charge_control_end_threshold`，不是 80 就写回去（7.3 内核起才有这个接口，SMC 接受 1–100）。电池过了 1000 次循环，健康度 78.5%（2026-12-07，1047 次），一直插着电停在高电量最伤电池。高于上限时 SMC 只停充，不放电，所以 hub 的掉电告警不会误报。安装：`sudo scripts/install-charge-limit.sh`（`LIMIT=` 可改）。
+  - 起因：原来只在开机时由 udev 规则写一次。12-08 开机后它不知什么时候变回了 0，12-16 电池从 95% 充到 100%，日志里什么都没有；12-23 才发现。T2 每 5 天的复位不会动它（12-23 04:30:35 前后都是 80）。现在每次写回去都有记录：`journalctl -u interlace-charge-limit`。
 - **休眠被禁用**：`sleep` / `suspend` / `hibernate` / `suspend-then-hibernate` 这几个 target 都已 mask。
 - **合盖熄屏**：`lid-monitor.service`（`/usr/local/bin/lid-backlight-monitor.sh`），合盖时把内屏背光关掉。
 - **电视固定 4K30**：`~/.config/monitors.xml`（仓库副本 `scripts/monitors.xml`）给 DP-2、DP-3 各写了两份配置（合盖时只有电视；开盖时电视加上关掉的内屏），都是 3840x2160@30、缩放 1。GNOME 只在登录时读这个文件。
