@@ -2,6 +2,7 @@ import asyncio
 import codecs
 import hashlib
 import logging
+import math
 import secrets
 import shutil
 import tempfile
@@ -24,6 +25,7 @@ import auth
 import bookmarks
 import config
 import events
+import frames
 import library as catalog_library
 from aria2_client import Aria2
 from auth import Device, require_device
@@ -97,8 +99,12 @@ async def lifespan(app: FastAPI):
     logger.info("starting interlace, version=%s", config.INTERLACE_VERSION)
     kodi.start()
     tv.start()
+    background = [asyncio.create_task(frames.keep_up(catalog_library.scan, somebody_watches))]
     yield
     logger.info("shutting down interlace")
+    for task in background:
+        task.cancel()
+    await asyncio.gather(*background, return_exceptions=True)
     await run_in_threadpool(catalog_library.close_media_probes)
     await tv.close()
     await aria2.close()
@@ -803,6 +809,25 @@ async def remove_bookmark(body: TitleIn, person: Person):
 
 
 # ---------- on-device playback ----------
+class Streamed(FileResponse):
+    """A file for a player, which reads it over hours."""
+
+    # When one was last read from.
+    last = -math.inf
+
+    async def __call__(self, scope, receive, send):
+        async def note(message):
+            Streamed.last = time.monotonic()
+            await send(message)
+
+        await super().__call__(scope, receive, note)
+
+
+def somebody_watches() -> bool:
+    """Whether the TV has something on, or a phone read a video within the last minute."""
+    return tv.busy or time.monotonic() - Streamed.last < 60
+
+
 @api.api_route("/api/file", methods=["GET", "HEAD"])
 def library_file(path: str):
     target = library_path(path)
@@ -818,7 +843,25 @@ def library_file(path: str):
         ".ssa": "text/x-ssa",
         ".vtt": "text/vtt",
     }.get(suffix)
-    return FileResponse(target, media_type=media_type)
+    return Streamed(target, media_type=media_type)
+
+
+@api.get("/api/frame")
+async def frame(path: str, at: Annotated[float, Query(ge=0, allow_inf_nan=False)]):
+    """That second of a video as a picture, 1280 pixels wide."""
+    picture = await frames.frame(library_video(path), at)
+    if picture is None:
+        raise HTTPException(404, "There is no picture at that second")
+    return FileResponse(picture, media_type="image/jpeg")
+
+
+@api.get("/api/strip")
+def strip(path: str):
+    """60 pictures of 320 x 180 spread over a video, ten across and six down."""
+    picture = frames.strip(library_video(path))
+    if not picture.is_file():
+        raise HTTPException(404, "It has not been made yet")
+    return FileResponse(picture, media_type="image/jpeg")
 
 
 @api.get("/api/progress")

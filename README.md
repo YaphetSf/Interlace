@@ -60,6 +60,7 @@ Kodi, or the filesystem.
 - Library listing with directory navigation, file upload and delete
 - Playback: pause, jump, stop, stop after this episode, volume, mute
 - The phones hear of what the TV does as it does it, whoever did it
+- Single pictures and a strip of 60 out of every video, HDR shown as SDR
 - Online playback from direct MP4/WebM/HLS/DASH URLs and yt-dlp-supported sites
 - 720p/1080p website playback via an ffmpeg copy-mux relay (no video re-encoding)
 - Audio-track and video-stream selection
@@ -91,6 +92,7 @@ backend/
   tv_subtitles.py     the subtitles the TV offers for a file
   stream_resolver.py  what a web address plays, by yt-dlp
   stream_relay.py     ffmpeg joining a web video's picture and sound for Kodi
+  frames.py           single pictures and strips out of the videos
   store.py            library.db: schema and connection
   tmdb.py             TMDB metadata and art client
   doctor.py           CLI diagnostics
@@ -137,7 +139,7 @@ curl -H "Authorization: Bearer $INCANDENZA_KEY" http://<lan-ip>:8000/api/status
 | `ARIA2_RPC_URL` | aria2 JSON-RPC endpoint |
 | `ARIA2_TOKEN` | aria2 `rpc-secret` token |
 | `DOWNLOAD_DIR` | directory aria2 saves to / library scans |
-| `DATA_DIR` | catalog database (`library.db`) and art cache; defaults to `~/.local/share/interlace` |
+| `DATA_DIR` | database (`library.db`), art cache, frames and strips; defaults to `~/.local/share/interlace` |
 | `TMDB_TOKEN` | TMDB API Read Access Token; empty serves parsed titles without art |
 | `TMDB_LANGUAGE` | TMDB metadata language (default `en-US`) |
 | `YT_DLP_PATH` | optional yt-dlp executable override; defaults to the installed Python module |
@@ -325,6 +327,7 @@ and `sample` videos are left out. Metadata and art come from TMDB when
           "airDate": "2005-09-20",
           "runtime": 22,
           "still": true,
+          "strip": true,
           "media": {
             "duration": 1318.4,
             "video": {"codec": "hevc", "width": 1920, "height": 1080, "bitDepth": 10, "hdr": null},
@@ -363,6 +366,7 @@ and `sample` videos are left out. Metadata and art come from TMDB when
 | `matched` | `auto` when the server picked the TMDB entry, `manual` when a client set it with `POST /api/catalog/match`, null without a match |
 | `cast` | TMDB's billing order, at most twelve; `profile` is whether `/api/art` has the person's photo |
 | `episodeOverview`, `airDate`, `still` | the episode's TMDB overview, air date (`YYYY-MM-DD`) and whether `/api/art` has its still; null / false for files that are not a matched episode |
+| `strip` | whether `/api/strip` has the file's strip of frames |
 | `media` | what `ffprobe` reads from the file, cached by path, size and mtime; null until the file has been probed or when probing fails. `hdr` is `dolbyVision`, `hdr10plus`, `hdr10`, `hlg` or null, the best the file carries; `language` is the stream's ISO 639-2 tag or null; `atmos` marks a Dolby Atmos (TrueHD or E-AC-3 JOC) track; a subtitle's `index` is that of its stream in the file |
 | `added` | the entry's mtime, Unix seconds |
 | `people` | how far everyone is, in registry order: `state` is `want` until they play it, `watching` until they finish it, then `watched`, and null when it is not theirs; `since` is when they put it there or last played it, Unix seconds; `next` is the file to go on with: the one they played last, else the show's next unfinished one, and the first once all are finished. A show's unnumbered videos do not count |
@@ -465,6 +469,18 @@ The subtitle a person picked for a file, with the same `path` rules as progress.
   videos and `.srt .ass .ssa .vtt` subtitles under `DOWNLOAD_DIR`: 403 outside it or
   for any other extension, 404 when missing. The device key goes in the
   `Authorization` header as on every other route.
+- `GET /api/frame?path=<absolute>&at=<seconds>` — the picture at that moment, `image/jpeg` 1280 px wide; 404 where there
+  is none
+- `GET /api/strip?path=<absolute>` — 60 pictures of 320 x 180 spread evenly over a video, ten across and six down, each
+  from the middle of its 60th: `image/jpeg`, 404 until it has been made
+
+The strips are made in the background, one after the other, and only while nothing is on the TV and no phone reads a
+video. They stay in `DATA_DIR/strips` as long as their video is there, the latest 200 single pictures in
+`DATA_DIR/frames`.
+
+`GET /api/capabilities` reports these as
+`features.catalog: {"titles": true, "art": <TMDB_TOKEN set>, "progress": true, "fileStreaming": true}`.
+
 ### Live
 
 - `GET /api/events` — server-sent events: `player` with the body of `GET /api/player`, `downloads` with that of

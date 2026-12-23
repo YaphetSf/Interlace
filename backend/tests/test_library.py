@@ -198,6 +198,7 @@ def test_catalog_without_token(client, catalog_dir, httpx_mock):
                 "airDate",
                 "runtime",
                 "still",
+                "strip",
                 "media",
                 "subtitles",
                 "progress",
@@ -207,7 +208,7 @@ def test_catalog_without_token(client, catalog_dir, httpx_mock):
             assert file["size"] == Path(file["path"]).stat().st_size
             assert file["progress"] == {} and file["episodeTitle"] is None
             assert file["episodeOverview"] is None and file["airDate"] is None and file["runtime"] is None
-            assert file["still"] is False and file["media"] is None
+            assert file["still"] is False and file["strip"] is False and file["media"] is None
     office = next(title for title in titles if title["id"] == OFFICE)
     assert [file["episode"] for file in office["files"]] == [1, 2, 10, None, None]
     assert [file["season"] for file in office["files"]] == [2, 2, 2, None, None]

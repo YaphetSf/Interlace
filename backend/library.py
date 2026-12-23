@@ -20,6 +20,7 @@ from starlette.concurrency import run_in_threadpool
 import auth
 import bookmarks
 import config
+import frames
 import media
 import tmdb
 from store import database
@@ -248,6 +249,7 @@ def _file(path: Path, root: Path, media_cache: dict) -> dict:
         "airDate": None,
         "runtime": None,
         "still": False,
+        "strip": frames.strip(path).is_file(),
         "media": metadata,
         "subtitles": subtitles,
         "progress": {},

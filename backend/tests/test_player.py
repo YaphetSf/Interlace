@@ -1,5 +1,6 @@
 """The player's routes: what they take, what they ask of the TV, and what they say when it doesn't work out."""
 
+import time
 from types import SimpleNamespace
 
 import pytest
@@ -7,6 +8,7 @@ import pytest
 import app as api
 import config
 import events
+import frames
 from kodi_client import KodiRefused
 from stream_relay import StreamRelayError
 from stream_resolver import Input, StreamResolutionError, Video
@@ -139,6 +141,48 @@ def test_what_is_deleted_leaves_the_tv_first(client, asked, mock_download_dir, m
     assert client.request("DELETE", "/api/library", json={"path": str(mock_download_dir / "tv.mp4")}).status_code == 200
     root = mock_download_dir.resolve()
     assert left == [root / "Movies", root / "tv.mp4"] and not any(path.exists() for path in left)
+
+
+def test_frames_and_strips(client, mock_download_dir, monkeypatch):
+    monkeypatch.setattr(config, "DATA_DIR", mock_download_dir / "data")
+    monkeypatch.setattr("media.probe", lambda *args, **kwargs: None)
+    video, picture = mock_download_dir / "tv.mp4", mock_download_dir / "picture.jpg"
+    picture.write_bytes(b"jpeg")
+
+    async def frame(path, at):
+        assert path == video.resolve()
+        return picture if at < 100 else None
+
+    monkeypatch.setattr(frames, "frame", frame)
+    response = client.get("/api/frame", params={"path": str(video), "at": 61.5})
+    assert response.status_code == 200 and response.content == b"jpeg"
+    assert response.headers["Content-Type"] == "image/jpeg"
+    for at, status in ((100, 404), (-1, 422), ("nan", 422)):
+        assert client.get("/api/frame", params={"path": str(video), "at": at}).status_code == status
+
+    def strip():
+        response = client.get("/api/strip", params={"path": str(video)})
+        titles = client.get("/api/catalog").json()["titles"]
+        return response, next(file["strip"] for title in titles for file in title["files"] if file["name"] == "tv.mp4")
+
+    response, told = strip()
+    assert response.status_code == 404 and not told
+    made = frames.strip(video.resolve())
+    made.parent.mkdir(parents=True)
+    made.write_bytes(b"strip")
+    response, told = strip()
+    assert response.status_code == 200 and response.content == b"strip" and told
+    for route in ("frame", "strip"):
+        assert client.get(f"/api/{route}", params={"path": "/etc/passwd", "at": 1}).status_code == 403
+        missing = str(mock_download_dir / "missing.mkv")
+        assert client.get(f"/api/{route}", params={"path": missing, "at": 1}).status_code == 404
+
+
+def test_a_phone_that_reads_a_video_is_somebody_watching(client, mock_download_dir, monkeypatch):
+    monkeypatch.setattr(api.Streamed, "last", time.monotonic() - 100)
+    assert not api.somebody_watches()
+    assert client.get("/api/file", params={"path": str(mock_download_dir / "tv.mp4")}).content == b"mp4"
+    assert api.somebody_watches()
 
 
 async def test_a_phones_progress_reaches_the_catalogs_in_a_while(mock_download_dir, monkeypatch):
