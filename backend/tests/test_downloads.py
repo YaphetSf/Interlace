@@ -1,0 +1,366 @@
+import asyncio
+import hashlib
+from types import SimpleNamespace
+
+import pytest
+
+import config
+import downloads
+import library
+
+from .fake_aria2 import SPEED, FakeAria2
+
+SHOW = "Slow.Horses.S02.1080p.WEB.h264"
+FILM = "Paris.Texas.1984.1080p.mkv"
+
+
+def bencode(value) -> bytes:
+    if isinstance(value, int):
+        return b"i%de" % value
+    if isinstance(value, bytes):
+        return b"%d:%s" % (len(value), value)
+    if isinstance(value, list):
+        return b"l%se" % b"".join(map(bencode, value))
+    return b"d%se" % b"".join(bencode(key) + bencode(value[key]) for key in sorted(value))
+
+
+INFO = {b"length": 5, b"name": FILM.encode(), b"piece length": 16384, b"pieces": bytes(range(20))}
+TORRENT = bencode({b"announce": b"http://example.com", b"info": INFO, b"url-list": [b"http://example.com/"]})
+HASH = hashlib.sha1(bencode(INFO)).hexdigest()
+
+
+@pytest.fixture
+def root(tmp_path, monkeypatch):
+    root = (tmp_path / "downloads").resolve()
+    root.mkdir()
+    monkeypatch.setattr(config, "DOWNLOAD_DIR", root)
+    monkeypatch.setattr(config, "DATA_DIR", tmp_path / "data")
+    monkeypatch.setattr("library.shutil.disk_usage", lambda path: SimpleNamespace(total=100, free=40))
+    return root
+
+
+@pytest.fixture
+def aria2(root, httpx_mock):
+    aria2 = FakeAria2(root)
+    httpx_mock.add_callback(aria2.answer, is_optional=True, is_reusable=True)
+    return aria2
+
+
+def put(root, *names):
+    """Files a download has begun to write, with what aria2 keeps beside them."""
+    for name in names:
+        path = root / name
+        path.parent.mkdir(exist_ok=True)
+        path.write_bytes(b"holes")
+        (root / f"{name.split('/')[0]}.aria2").touch()
+
+
+def on_disk(root) -> list[str]:
+    return sorted(str(path.relative_to(root)) for path in root.rglob("*"))
+
+
+def listed(client) -> list[dict]:
+    response = client.get("/api/downloads")
+    assert response.status_code == 200
+    return response.json()
+
+
+def season(aria2, status="active") -> dict:
+    """A season of which the first episode has arrived, and the torrent file aria2 has kept of it."""
+    files = {"Slow.Horses.S02E01.mkv": (1000, 1000), "Slow.Horses.S02E02.mkv": (400, 1000), "info.nfo": (0, 10)}
+    put(aria2.root, *(f"{SHOW}/{name}" for name in files))
+    (aria2.root / "0123.torrent").write_bytes(TORRENT)
+    return aria2.torrent("season", status, SHOW, HASH, files)
+
+
+def test_a_season_on_its_way_is_listed_as_the_title_it_will_be(client, aria2):
+    season(aria2)
+    assert listed(client) == [
+        {
+            "gid": "season",
+            "name": SHOW,
+            "titleId": SHOW,
+            "title": "Slow Horses",
+            "season": 2,
+            "status": "downloading",
+            "total": 2010,
+            "completed": 1400,
+            "progress": 69.7,
+            "speed": SPEED,
+            "left": 6,
+            "is_torrent": True,
+            "error": None,
+        }
+    ]
+    files = client.get("/api/catalog").json()["titles"][0]["files"]
+    assert [(file["episode"], file["download"]) for file in files] == [(1, None), (2, 0.4)]
+
+    # Once TMDB has said what it is, it goes by that name in both.
+    with library.database() as db:
+        db.execute(
+            "INSERT INTO matches (title_id, tmdb_id, title, looked_up) VALUES (?, 95480, 'Slow Horses!', 0)", (SHOW,)
+        )
+    assert listed(client)[0]["title"] == client.get("/api/catalog").json()["titles"][0]["title"] == "Slow Horses!"
+
+
+def test_only_what_is_still_to_come_is_listed(client, aria2):
+    aria2.add("film", "active", {FILM: (250, 1000)})
+    aria2.torrent("seeding", "active", "Whole", HASH, {"Whole.mkv": (1000, 1000)})
+    aria2.lookup("magnet")
+    aria2.add("asking", "active", {"": (0, 0)})
+    aria2.add("later", "waiting", {"": (0, 0)})
+    aria2.add("held", "paused", {"Held.2020.mkv": (500, 1000)})
+    aria2.add("music", "waiting", {"Album/01.flac": (0, 1000)})
+    aria2.lookup("looked up", "complete", followedBy=["film"])
+    aria2.add("done", "complete", {"Done.2020.mkv": (1000, 1000)}, errorCode="0", errorMessage="")
+    aria2.add("thrown away", "removed", {"Gone.2020.mkv": (10, 1000)}, errorCode="31", errorMessage="")
+    keys = ("gid", "status", "titleId", "title", "season", "left")
+    assert [tuple(item[key] for key in keys) for item in listed(client)] == [
+        ("film", "downloading", FILM, "Paris Texas", None, 7),
+        ("asking", "downloading", None, "https://example.com/", None, None),
+        ("later", "waiting", None, "https://example.com/", None, None),
+        ("held", "paused", "Held.2020.mkv", "Held", None, None),
+        ("music", "waiting", None, "01.flac", None, None),
+    ]
+
+
+def test_what_only_seeds_is_whole(client, aria2):
+    # aria2 keeps its control file until it lets go of the torrent.
+    put(aria2.root, "Whole/Whole.2020.mkv")
+    aria2.torrent("seeding", "active", "Whole", HASH, {"Whole.2020.mkv": (1000, 1000)})
+    assert listed(client) == []
+    assert client.get("/api/catalog").json()["titles"][0]["files"][0]["download"] is None
+    aria2.queue.append(aria2.queue[0] | {"gid": "again", "status": "waiting", "completedLength": "0"})
+    assert client.delete("/api/downloads/again").status_code == 200
+    assert client.get("/api/catalog").json()["titles"][0]["id"] == "Whole"
+    assert client.request("DELETE", "/api/catalog/title", json={"id": "Whole"}).json()["titles"] == []
+    assert aria2.queue == [] and on_disk(aria2.root) == []
+
+
+def test_a_failed_download_says_why(client, aria2):
+    # The hundred that ended last are asked for, not the first.
+    for number in range(150):
+        aria2.add(f"old {number}", "complete", {f"Old.{number}.mkv": (10, 10)}, errorCode="0", errorMessage="")
+    texts = {"1": "No URI available.", "3": "Resource not found", "9": "No space left on device", "13": "File exists, but"}
+    for code, text in texts.items():
+        aria2.add(code, "error", {f"Failed.{code}.mkv": (0, 1000)}, errorCode=code, errorMessage=text)
+    assert [(item["gid"], item["status"], item["error"]) for item in listed(client)] == [
+        ("13", "failed", "It is already here"),
+        ("9", "failed", "The disk is full"),
+        ("3", "failed", "There is nothing behind that link"),
+        ("1", "failed", "No URI available."),
+    ]
+
+
+def test_without_aria2_nothing_is_taken_for_finished(client, root):
+    put(root, FILM)
+    calls = [("GET", ""), ("POST", ""), ("POST", "/a/pause"), ("POST", "/a/resume"), ("DELETE", "/a")]
+    for method, path in calls:
+        response = client.request(method, f"/api/downloads{path}", json={"uri": "https://example.com/film.mkv"})
+        assert (response.status_code, response.json()) == (503, {"detail": "aria2 isn't running"})
+    # It would start over with a film that was deleted meanwhile.
+    assert client.request("DELETE", "/api/catalog/title", json={"id": FILM}).status_code == 503
+    assert client.get("/api/catalog").json()["titles"][0]["files"][0]["download"] == 0
+
+
+@pytest.mark.parametrize("status", ["active", "paused", "waiting", "error"])
+def test_removing_an_unfinished_download_leaves_nothing(client, aria2, status):
+    season(aria2, status)
+    aria2.closing = 2
+    others = ["Other.2020.mkv", "other.torrent"]
+    for name in others:
+        (aria2.root / name).write_bytes(b"not of this one")
+    assert client.delete("/api/downloads/season").json() == {"ok": True}
+    assert on_disk(aria2.root) == others
+    assert listed(client) == aria2.queue == aria2.ended == []
+
+
+def test_removing_a_finished_download_keeps_its_film(client, aria2):
+    (aria2.root / FILM).write_bytes(b"film")
+    aria2.add("film", "complete", {FILM: (4, 4)})
+    assert client.delete("/api/downloads/film").json() == {"ok": True}
+    assert on_disk(aria2.root) == [FILM]
+    assert aria2.ended == []
+    response = client.delete("/api/downloads/film")
+    assert (response.status_code, response.json()) == (404, {"detail": "That download is gone"})
+
+
+@pytest.mark.parametrize("status", ["waiting", "error"])
+def test_a_torrent_whose_files_are_here_already_does_not_take_them_along(client, aria2, status):
+    films = {"Film.mkv": (0, 1000), "Film.en.srt": (0, 10)}
+    aria2.torrent("again", status, "Film.2020", HASH, films, errorCode="13", errorMessage="File exists, but")
+    (aria2.root / "Film.2020").mkdir()
+    for name in films:
+        (aria2.root / "Film.2020" / name).write_bytes(b"whole")
+    assert listed(client)[0]["titleId"] == "Film.2020"
+    assert client.get("/api/catalog").json()["titles"][0]["files"][0]["download"] is None
+    assert client.delete("/api/downloads/again").status_code == 200
+    assert on_disk(aria2.root) == ["Film.2020", "Film.2020/Film.en.srt", "Film.2020/Film.mkv"]
+
+
+def test_a_torrent_added_twice_keeps_its_files_until_both_are_removed(client, aria2):
+    aria2.queue.append(season(aria2, "paused") | {"gid": "again", "status": "active"})
+    before = on_disk(aria2.root)
+    assert client.delete("/api/downloads/season").status_code == 200
+    assert on_disk(aria2.root) == before
+    assert client.delete("/api/downloads/again").status_code == 200
+    assert on_disk(aria2.root) == []
+
+
+def test_pausing_and_going_on(client, aria2):
+    season(aria2)
+    assert client.post("/api/downloads/season/pause").json() == {"ok": True}
+    assert (listed(client)[0]["status"], listed(client)[0]["left"]) == ("paused", None)
+    response = client.post("/api/downloads/season/pause")
+    assert (response.status_code, response.json()) == (400, {"detail": "It can't be paused now"})
+    assert client.post("/api/downloads/season/resume").json() == {"ok": True}
+    assert listed(client)[0]["status"] == "waiting"
+    response = client.post("/api/downloads/season/resume")
+    assert (response.status_code, response.json()) == (400, {"detail": "It can't go on now"})
+    response = client.post("/api/downloads/gone/pause")
+    assert (response.status_code, response.json()) == (404, {"detail": "That download is gone"})
+
+
+def test_adding_a_link(client, aria2):
+    assert client.post("/api/downloads", json={"uri": " https://example.com/film.mkv\n"}).json() == {"gid": "link0"}
+    assert listed(client)[0]["name"] == "https://example.com/film.mkv"
+    response = client.post("/api/downloads", json={"uri": "film.mkv"})
+    assert (response.status_code, response.json()) == (400, {"detail": "That isn't a link to download"})
+
+
+def test_adding_a_torrent(client, aria2):
+    assert client.post("/api/downloads/torrent", files={"file": ("a.torrent", TORRENT)}).json() == {"gid": "new"}
+    assert aria2.calls == ["addTorrent"]
+    # aria2 would keep the file it refuses.
+    response = client.post("/api/downloads/torrent", files={"file": ("a.torrent", b"<html>")})
+    assert (response.status_code, response.json()) == (400, {"detail": "That isn't a torrent file"})
+    assert aria2.calls == ["addTorrent"]
+
+
+def test_deleting_a_title_on_its_way_ends_its_download(client, aria2):
+    season(aria2)
+    aria2.add("film", "active", {FILM: (1, 5)})
+    put(aria2.root, FILM)
+    episode = f"{aria2.root}/{SHOW}/Slow.Horses.S02E01.mkv"
+    response = client.request("DELETE", "/api/catalog/file", json={"path": episode})
+    assert (response.status_code, response.json()) == (409, {"detail": "Still downloading"})
+    catalog = client.request("DELETE", "/api/catalog/title", json={"id": SHOW}).json()
+    assert [title["id"] for title in catalog["titles"]] == [FILM]
+    assert [download["gid"] for download in aria2.queue] == ["film"]
+    # A film that is a file of its own is the whole title.
+    assert client.request("DELETE", "/api/catalog/file", json={"path": f"{aria2.root}/{FILM}"}).json()["titles"] == []
+    assert aria2.queue == [] and on_disk(aria2.root) == []
+
+
+@pytest.mark.parametrize("title_id", ["", ".", "..", "/etc", "Missing", "a/b", "nul\0"])
+def test_only_a_title_that_is_there_has_downloads_to_end(client, aria2, title_id):
+    assert client.request("DELETE", "/api/catalog/title", json={"id": title_id}).status_code == 404
+    assert aria2.calls == []
+
+
+@pytest.fixture
+def told(monkeypatch):
+    told = []
+    monkeypatch.setattr("events.changed", told.append)
+    return told
+
+
+async def test_the_catalog_changes_when_a_file_is_whole(aria2, told):
+    assert await downloads.refresh() is False
+    assert told == []
+    download = season(aria2)
+    assert await downloads.refresh() is True
+    assert told == ["catalog"]
+    download["files"][1]["completedLength"], download["completedLength"] = "700", "1700"
+    assert await downloads.refresh() is True
+    assert told == ["catalog"]
+    assert library.arriving[f"{aria2.root}/{SHOW}/Slow.Horses.S02E02.mkv"] == 0.7
+    assert downloads.listed[0]["completed"] == 1700
+    download["files"][1]["completedLength"] = "1000"
+    await downloads.refresh()
+    assert told == ["catalog"] * 2
+    aria2.queue.clear()
+    assert await downloads.refresh() is False
+    assert told == ["catalog"] * 3
+    assert library.arriving == {} and downloads.listed == []
+
+
+async def test_every_change_of_the_list_is_told_once(aria2, told, monkeypatch):
+    waits = []
+
+    async def wait_for(event, seconds):
+        event.close()
+        waits.append((told.count("downloads"), seconds))
+        match len(waits):
+            case 1:
+                season(aria2)
+            case 3:
+                aria2.queue[0]["completedLength"] = "1700"
+                # A phone that asks sees it before the others are told.
+                await downloads.refresh()
+                assert told.count("downloads") == 1
+            case 5:
+                raise asyncio.CancelledError
+        raise TimeoutError
+
+    monkeypatch.setattr("downloads.asyncio.wait_for", wait_for)
+    with pytest.raises(asyncio.CancelledError):
+        await downloads.watch()
+    assert waits == [(0, 30), (1, 2), (1, 2), (2, 2), (2, 2)]
+
+
+async def test_the_list_is_read_when_something_is_added(aria2, told):
+    watching = asyncio.create_task(downloads.watch())
+    try:
+        async with asyncio.timeout(5):
+            while not aria2.calls:
+                await asyncio.sleep(0)
+            await downloads.add("https://example.com/film.mkv")
+            while not downloads.listed:
+                await asyncio.sleep(0)
+    finally:
+        watching.cancel()
+    assert told == ["downloads"]
+
+
+async def test_an_aria2_that_is_away_is_logged_once_and_its_return_told(told, monkeypatch, caplog):
+    away, waits = [False, True, True, False, False], []
+
+    async def listing():
+        if away[len(waits)]:
+            raise downloads.Aria2Away("nobody there")
+        return []
+
+    async def wait_for(event, seconds):
+        event.close()
+        waits.append((len(told), seconds))
+        if len(waits) == len(away):
+            raise asyncio.CancelledError
+        raise TimeoutError
+
+    monkeypatch.setattr("downloads.aria2.downloads", listing)
+    monkeypatch.setattr("downloads.asyncio.wait_for", wait_for)
+    with pytest.raises(asyncio.CancelledError):
+        await downloads.watch()
+    # The list is as empty as it was before.
+    assert waits == [(0, 30), (0, 30), (0, 30), (1, 30), (1, 30)] and told == ["downloads"]
+    assert [record.getMessage() for record in caplog.records] == ["aria2 gives no list: nobody there"]
+
+
+async def test_a_title_on_its_way_is_looked_up_at_once(aria2, monkeypatch):
+    woken = []
+    monkeypatch.setattr("library.wake", lambda: woken.append(True))
+    monkeypatch.setattr("media.probe", lambda path, timeout: None)
+    season(aria2)
+    await library.catalog("test phone")
+    assert woken == [True]
+    await library.catch_up()
+    await library.catalog("test phone")
+    assert woken == [True]
+
+
+def test_the_hash_of_a_torrent():
+    assert downloads.info_hash(TORRENT) == HASH
+    broken = [b"", b"<html>", b"d", b"de", b"i5e", b"4:info", b"d4:info", b"d4:infod", b"d3:abci1ee", TORRENT[:-40]]
+    for junk in [*broken, b"d" + b"9" * 5000 + b":", b"d4:info" + b"l" * 100_000]:
+        assert downloads.info_hash(junk) is None, junk[:20]

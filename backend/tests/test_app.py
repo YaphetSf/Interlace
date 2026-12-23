@@ -186,18 +186,6 @@ def test_subtitle_upload_decodes_utf16_ass(client, mock_download_dir, monkeypatc
     assert b"\x00" not in saved
 
 
-def test_download_pause_returns_502_on_aria2_failure(client, httpx_mock: HTTPXMock):
-    httpx_mock.add_exception(httpx.ConnectError("connection refused"))
-    r = client.post("/api/downloads/fakegid/pause")
-    assert r.status_code == 502
-
-
-def test_download_remove_returns_502_on_aria2_failure(client, httpx_mock: HTTPXMock):
-    httpx_mock.add_exception(httpx.ConnectError("connection refused"))
-    r = client.request("DELETE", "/api/downloads/fakegid")
-    assert r.status_code == 502
-
-
 def test_player_returns_502_on_kodi_failure(client, httpx_mock: HTTPXMock):
     """When Kodi RPC is unreachable, player should return 502 not 500."""
     httpx_mock.add_exception(httpx.ConnectError("connection refused"))

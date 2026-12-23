@@ -38,6 +38,14 @@ def device_registry(monkeypatch, tmp_path):
     return registry
 
 
+@pytest.fixture(autouse=True)
+def no_aria2(monkeypatch):
+    """No test reaches an aria2 that runs here."""
+    monkeypatch.setattr("downloads.aria2.url", "http://127.0.0.1:1/jsonrpc")
+    monkeypatch.setattr("downloads.listed", [])
+    monkeypatch.setattr("library.arriving", {})
+
+
 @pytest.fixture
 def client():
     return TestClient(app, base_url=INTERLACE, client=PHONE, headers={"Authorization": f"Bearer {DEVICE_KEY}"})

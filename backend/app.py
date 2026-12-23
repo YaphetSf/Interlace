@@ -22,9 +22,10 @@ from starlette.middleware.gzip import GZipMiddleware
 import auth
 import bookmarks
 import config
+import downloads
 import events
 import library as catalog_library
-from aria2_client import Aria2
+from aria2_client import Aria2Away
 from auth import Device, require_device
 from kodi_client import Kodi
 from library import SUBTITLE_SUFFIXES as _SUBTITLE_SUFFIXES
@@ -37,6 +38,8 @@ from tv_progress import TVProgress
 _net_snapshot: tuple[float, int, int] | None = None
 
 logging.basicConfig(level=logging.INFO, format="%(asctime)s [%(levelname)s] %(name)s: %(message)s")
+# It would write a line for every look at aria2.
+logging.getLogger("httpx").setLevel(logging.WARNING)
 logger = logging.getLogger("interlace")
 
 _SUBTITLE_ENCODINGS = ("utf-8-sig", "gb18030", "big5", "cp1252", "latin-1")
@@ -94,14 +97,14 @@ def configure_upload_temp_dir():
 async def lifespan(app: FastAPI):
     configure_upload_temp_dir()
     logger.info("starting interlace, version=%s", config.INTERLACE_VERSION)
-    background = [asyncio.create_task(catalog_library.keep_up())]
+    background = [asyncio.create_task(catalog_library.keep_up()), asyncio.create_task(downloads.watch())]
     yield
     logger.info("shutting down interlace")
     for task in background:
         task.cancel()
     await asyncio.gather(*background, return_exceptions=True)
     await tv_progress.close()
-    await aria2.close()
+    await downloads.aria2.close()
     await kodi.close()
 
 
@@ -127,7 +130,6 @@ def loopback_only(request: Request):
         raise HTTPException(status_code=403, detail="Stream relay requires a loopback peer")
 
 
-aria2 = Aria2()
 kodi = Kodi()
 tv_progress = TVProgress(kodi)
 
@@ -149,6 +151,17 @@ async def not_found(request: Request, error: catalog_library.NotFound):
 async def tmdb_failed(request: Request, error: catalog_library.TMDBError):
     logger.warning("TMDB matching failed: %s", error)
     return JSONResponse({"detail": "TMDB didn't answer"}, 502)
+
+
+@app.exception_handler(Aria2Away)
+async def aria2_away(request: Request, error: Aria2Away):
+    logger.warning("aria2 does not answer: %s", error)
+    return JSONResponse({"detail": "aria2 isn't running"}, 503)
+
+
+@app.exception_handler(downloads.Refused)
+async def refused(request: Request, error: downloads.Refused):
+    return JSONResponse({"detail": str(error)}, 400)
 
 
 def library_path(path: str, *, allow_root: bool = False) -> Path:
@@ -430,31 +443,39 @@ async def system_stats():
 # ---------- downloads ----------
 @api.get("/api/downloads")
 async def list_downloads():
-    try:
-        return await aria2.all_downloads()
-    except Exception as e:
-        logger.error("aria2 list_downloads failed: %s", e)
-        raise HTTPException(502, f"aria2: {e}")
+    await downloads.refresh()
+    return downloads.listed
 
 
 @api.post("/api/downloads")
 async def add_download(body: UriIn):
-    try:
-        return {"gid": await aria2.add_uri(body.uri.strip())}
-    except Exception as e:
-        logger.error("aria2 add_uri failed: %s", e)
-        raise HTTPException(502, f"aria2: {e}")
+    return {"gid": await downloads.add(body.uri.strip())}
 
 
 @api.post("/api/downloads/torrent")
 async def add_torrent(file: UploadFile = File(...)):
-    try:
-        return {"gid": await aria2.add_torrent(await file.read())}
-    except Exception as e:
-        logger.error("aria2 add_torrent failed: %s", e)
-        raise HTTPException(502, f"aria2: {e}")
+    return {"gid": await downloads.add_torrent(await file.read())}
 
 
+@api.post("/api/downloads/{gid}/pause")
+async def pause_dl(gid: str):
+    await downloads.pause(gid)
+    return {"ok": True}
+
+
+@api.post("/api/downloads/{gid}/resume")
+async def resume_dl(gid: str):
+    await downloads.resume(gid)
+    return {"ok": True}
+
+
+@api.delete("/api/downloads/{gid}")
+async def remove_dl(gid: str):
+    await downloads.remove(gid)
+    return {"ok": True}
+
+
+# ---------- uploads ----------
 @api.post("/api/upload")
 def upload_file(path: str = Form(""), file: UploadFile = File(...)):
     try:
@@ -534,36 +555,6 @@ async def upload_subtitle(file: UploadFile = File(...), video_path: str | None =
         raise
     except Exception as e:
         raise HTTPException(status_code=500, detail=str(e))
-
-
-@api.post("/api/downloads/{gid}/pause")
-async def pause_dl(gid: str):
-    try:
-        await aria2.pause(gid)
-    except Exception as e:
-        logger.error("aria2 pause gid=%s failed: %s", gid, e)
-        raise HTTPException(502, f"aria2: {e}")
-    return {"ok": True}
-
-
-@api.post("/api/downloads/{gid}/resume")
-async def resume_dl(gid: str):
-    try:
-        await aria2.unpause(gid)
-    except Exception as e:
-        logger.error("aria2 resume gid=%s failed: %s", gid, e)
-        raise HTTPException(502, f"aria2: {e}")
-    return {"ok": True}
-
-
-@api.delete("/api/downloads/{gid}")
-async def remove_dl(gid: str):
-    try:
-        await aria2.remove(gid)
-    except Exception as e:
-        logger.error("aria2 remove gid=%s failed: %s", gid, e)
-        raise HTTPException(502, f"aria2: {e}")
-    return {"ok": True}
 
 
 # ---------- thumbnails ----------
@@ -763,12 +754,20 @@ async def catalog_place(body: PathIn, person: Person):
 
 @api.delete("/api/catalog/title")
 async def catalog_delete(body: TitleIn, person: Person):
+    title = await run_in_threadpool(catalog_library.scan_title, body.id)
+    await downloads.drop(title["id"])
     return await deleted(person, catalog_library.delete_title, body.id)
 
 
 @api.delete("/api/catalog/file")
 async def catalog_delete_file(body: PathIn, person: Person):
-    return await deleted(person, catalog_library.delete_file, library_video(body.path))
+    video = library_video(body.path)
+    title = await run_in_threadpool(catalog_library.scan_title, bookmarks.title_id(video))
+    if len(title["files"]) > 1 and catalog_library.under_way(video):
+        # aria2 would only write it anew.
+        raise HTTPException(409, "Still downloading")
+    await downloads.drop(title["id"])
+    return await deleted(person, catalog_library.delete_file, video)
 
 
 async def deleted(person: str, delete, what) -> dict:

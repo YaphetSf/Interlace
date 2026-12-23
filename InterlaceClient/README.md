@@ -9,8 +9,11 @@ let client = InterlaceClient(key: { deviceKey }) {
     // Read the app's current configuration on every request.
     InterlaceEndpoint(url: serverURL)
 }
-let library = try await client.library(path: "Series")
-try await client.play(path: library.items[0].path)
+// A person goes by the name of their device key.
+let catalog = try await client.catalog()
+if let file = catalog.titles.first?.next(for: [person]) {
+    try await client.play(path: file.path, people: [person])
+}
 ```
 
 The endpoint URL is the server root, optionally including a reverse proxy's base
@@ -29,6 +32,8 @@ Transports return non-2xx statuses unchanged; the client maps them to typed erro
 Every call that changes the catalog returns the new one, so an app shows it without reading again; the higher
 `revision` is the newer one. A file with a `download` is still arriving and cannot be played yet, and
 `CatalogTitle.next(for:)` is nil while that is the one to go on with.
+`downloads()` lists what is on its way under the name its title will have; `removeDownload(gid:)` also deletes what
+has arrived of it.
 `HTTPTransport.fileRequest(path:)` builds an authenticated request for file streaming.
 Only `HTTPTransport` streams files; a watch relay cannot.
 

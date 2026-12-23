@@ -30,13 +30,13 @@ import tmdb
 from store import database
 
 logger = logging.getLogger("interlace.library")
-# How much of each file has arrived, by path, for every download that is not finished; downloads.py keeps it.
+# How much has arrived of each file aria2 is writing, by path; downloads.py keeps it.
 arriving: dict[str, float] = {}
 # Fetching and manual matching of one title never interleave.
 _title_locks: dict[str, asyncio.Lock] = {}
 _awake: asyncio.Event | None = None
-# The whole files on disk when the background last went over the titles.
-_seen: set[tuple[str, int]] = set()
+# The files on disk when the background last went over the titles.
+_seen: set[tuple[str, int | None]] = set()
 
 VIDEO_EXT = {
     ".mkv",
@@ -183,13 +183,18 @@ def _control_file(path: Path) -> Path:
     return path.with_name(path.name + ".aria2")
 
 
+def under_way(path: Path) -> bool:
+    """Whether aria2 has a download of this file, or of the title it is in, that has begun and not ended."""
+    top = config.DOWNLOAD_DIR.resolve() / bookmarks.title_id(path)
+    return _control_file(path).exists() or _control_file(top).exists()
+
+
 def arrived(path: Path) -> float | None:
-    """How much of a file has arrived; None once it is whole. The control file counts for what aria2 does not name,
-    because it is away or was told to forget it."""
+    """How much of a file has arrived; None once it is whole. What aria2 does not name, because it is away or was told
+    to forget it, has only its control file to tell."""
     fraction = arriving.get(str(path))
     if fraction is None:
-        top = config.DOWNLOAD_DIR.resolve() / bookmarks.title_id(path)
-        fraction = 0.0 if _control_file(path).exists() or _control_file(top).exists() else 1.0
+        fraction = 0.0 if under_way(path) else 1.0
     return fraction if fraction < 1 else None
 
 
@@ -275,6 +280,19 @@ def parse_entry(title_id: str, videos: Iterable[str]) -> ParsedName | None:
     parsed = parse_name(title_id)
     seasons = {video.season for name in videos if (video := parse_name(name)) and video.episode is not None}
     return replace(parsed, season=None) if parsed and not seasons <= {parsed.season, 0} else parsed
+
+
+def heading(files: Iterable[Path]) -> dict | None:
+    """What the catalog calls the title a download brings; None when there is no video in it."""
+    videos = [path for path in files if _is_video(path) and title_of(str(path))]
+    if not videos:
+        return None
+    title_id = bookmarks.title_id(videos[0])
+    parsed = parse_entry(title_id, [path.name for path in videos])
+    if parsed is None:
+        return None
+    match = _match(title_id)
+    return {"titleId": title_id, "title": match and match["title"] or parsed.title, "season": parsed.season}
 
 
 def _base(title_id: str, kind: str, added: int, files: list[dict]) -> dict:
@@ -442,8 +460,11 @@ def _view(viewer: str) -> dict:
     return {"disk": {"free": disk.free, "total": disk.total}, "titles": list(titles.values())}
 
 
-def _whole_files(titles: list[dict]) -> set[tuple[str, int]]:
-    return {(file["path"], file["size"]) for title in titles for file in title["files"] if file["download"] is None}
+def _on_disk(titles: list[dict]) -> set[tuple[str, int | None]]:
+    """The files of these titles, with a size once they are whole."""
+    return {
+        (file["path"], file["size"] if file["download"] is None else None) for title in titles for file in title["files"]
+    }
 
 
 async def catalog(person: str) -> dict:
@@ -452,7 +473,7 @@ async def catalog(person: str) -> dict:
     revision = events.revision
     view = await run_in_threadpool(_view, person)
     # Files also come and go without aria2 or an upload.
-    if _whole_files(view["titles"]) != _seen:
+    if _on_disk(view["titles"]) != _seen:
         wake()
     return {"revision": revision} | view
 
@@ -550,6 +571,21 @@ def delete_file(video: Path) -> None:
     if not files:
         raise NotFound("Video not found")
     _delete(title, files)
+
+
+def delete_download(files: Iterable[Path]) -> None:
+    """Deletes what has arrived of a download. Files it had not begun to write were here before, and stay."""
+    root = config.DOWNLOAD_DIR.resolve()
+    files = {path for path in files if root in path.parents and under_way(path)}
+    for title_id in {bookmarks.title_id(path) for path in files}:
+        with suppress(NotFound):
+            title = scan_title(title_id)
+            if videos := [file for file in title["files"] if Path(file["path"]) in files]:
+                _delete(title, videos)
+        _control_file(root / title_id).unlink(missing_ok=True)
+    for path in files:
+        _control_file(path).unlink(missing_ok=True)
+        _remove(path)
 
 
 def _match(title_id: str) -> dict | None:
@@ -822,7 +858,7 @@ async def catch_up() -> None:
     """Goes over the titles once and gets what TMDB and ffprobe have not said about them."""
     global _seen
     titles = await run_in_threadpool(_known_titles)
-    _seen = _whole_files(titles)
+    _seen = _on_disk(titles)
     async with asyncio.TaskGroup() as tasks:
         tasks.create_task(_probe_all(titles))
         tasks.create_task(_fetch_all(titles))

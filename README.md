@@ -86,6 +86,7 @@ backend/
   aria2_client.py     aria2 JSON-RPC client
   kodi_client.py      Kodi JSON-RPC client
   config.py           env-backed configuration
+  downloads.py        what is on its way, and how much of it has arrived
   library.py          catalog scanning and metadata cache
   bookmarks.py        where each person is in what, and who they watch it with
   tv_progress.py      bookmarks of whoever is watching the TV
@@ -189,12 +190,14 @@ rpc-listen-port=6800
 rpc-secret=YOUR_TOKEN
 dir=/home/you/Downloads
 continue=true
+file-allocation=falloc
+seed-time=0
 save-session=/home/you/.aria2/aria2.session
 input-file=/home/you/.aria2/aria2.session
 ```
 
-Avoid `force-save=true`: it leaves `.aria2` control files on completed
-downloads, which the library scanner treats as still-downloading and hides.
+Avoid `force-save=true`: it leaves the `.aria2` control files of completed
+downloads, and the catalog takes a file that has one for one still arriving.
 
 ### Kodi
 
@@ -223,12 +226,46 @@ and subtitle choices are kept, and its `person` what the app calls them. A key w
 
 ### Downloads
 
-- `GET /api/downloads` — list all downloads (active, waiting, stopped)
-- `POST /api/downloads` — add a magnet/HTTP URI
-- `POST /api/downloads/torrent` — upload a `.torrent` file
-- `POST /api/downloads/{gid}/pause` — pause
-- `POST /api/downloads/{gid}/resume` — resume
-- `DELETE /api/downloads/{gid}` — remove
+- `GET /api/downloads` — what is on its way, the failed ones last
+
+```json
+[
+  {
+    "gid": "0123456789abcdef",
+    "name": "The.Office.US.S02.1080p.BluRay.x265-RARBG",
+    "titleId": "The.Office.US.S02.1080p.BluRay.x265-RARBG",
+    "title": "The Office",
+    "season": 2,
+    "status": "downloading",
+    "total": 8589934592,
+    "completed": 4294967296,
+    "progress": 50.0,
+    "speed": 1048576,
+    "left": 4096,
+    "is_torrent": true,
+    "error": null
+  }
+]
+```
+
+A download leaves the list when it is whole, also while aria2 still seeds it. What a magnet link stands for is looked
+up first, and until that is known it is not listed.
+
+| Field | Rule |
+|---|---|
+| `titleId`, `title`, `season` | the title it brings, by the catalog's `id`, `title` and `season`; the catalog holds it once a file of it is on disk. `titleId` and `season` are null and `title` is `name` when there is no video in it, or as long as a link's server has not answered |
+| `status` | `downloading`, `waiting`, `paused` or `failed` |
+| `progress` | percent |
+| `left` | seconds until it is whole at the present `speed` (bytes per second); null when that cannot be told |
+| `error` | why it failed, as a sentence |
+
+- `POST /api/downloads` — `{"uri"}`; adds a magnet or HTTP link and answers with its `gid`
+- `POST /api/downloads/torrent` — the same for a `.torrent` file, the multipart field `file`
+- `POST /api/downloads/{gid}/pause` / `POST /api/downloads/{gid}/resume`
+- `DELETE /api/downloads/{gid}` — ends a download and deletes what has arrived of it, with the torrent file aria2 keeps;
+  of a finished one only aria2's entry goes
+
+What aria2 refuses answers 400, a `gid` it does not know 404. Without aria2 all of these answer 503.
 
 ### Library
 
@@ -407,9 +444,10 @@ same name is there to watch again.
 - `POST /api/catalog/place` — `{"path"}`; the caller goes on from that file: everything before it in its title is
   watched, it and what follows is not
 - `DELETE /api/catalog/title` — `{"id"}`; deletes the title's entry under `DOWNLOAD_DIR`, a loose file with its
-  subtitles
+  subtitles, and ends its download if it is still arriving
 - `DELETE /api/catalog/file` — `{"path"}`; deletes one file with its subtitles and everyone's places in it. A title's
-  last file takes the title along, as above
+  last file takes the title along, as above. 409 for one of several as long as aria2 has the title's download, which
+  would write it anew
 
 ### Progress
 

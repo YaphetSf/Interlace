@@ -115,22 +115,42 @@ public struct DownloadResponse: Codable, Equatable, Sendable {
     public let gid: String
 }
 
+/// A download that is not finished.
 public struct DownloadItem: Codable, Equatable, Identifiable, Sendable {
     public let gid: String
+    /// The torrent's or the file's own name, a link's address until its server has answered.
     public let name: String
-    public let status: String
+    /// The title it brings, by the id, name and season the catalog has for it. The catalog holds it once a file of it
+    /// is on disk. nil when it brings no video, or it is not known yet; `title` is `name` then.
+    public let titleId: String?
+    public let title: String
+    public let season: Int?
+    public let status: DownloadStatus
     public let total: Int64
     public let completed: Int64
     public let progress: Double
     public let speed: Int64
+    /// Seconds until it is whole; nil when that cannot be told.
+    public let left: Int?
     public let isTorrent: Bool
+    /// Why it failed, as a sentence.
     public let error: String?
 
     public var id: String { gid }
 
     enum CodingKeys: String, CodingKey {
-        case gid, name, status, total, completed, progress, speed, error
+        case gid, name, titleId, title, season, status, total, completed, progress, speed, left, error
         case isTorrent = "is_torrent"
+    }
+}
+
+public enum DownloadStatus: String, Codable, Equatable, Sendable {
+    case downloading, waiting, paused, failed
+    /// A status newer than this client.
+    case other
+
+    public init(from decoder: any Decoder) throws {
+        self = Self(rawValue: try decoder.singleValueContainer().decode(String.self)) ?? .other
     }
 }
 

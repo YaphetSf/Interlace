@@ -35,6 +35,7 @@ public struct InterlaceClient: Sendable {
         try await send(InterlaceRequest(path: "/api/system"))
     }
 
+    /// What is on its way; a download leaves the list when it is whole.
     public func downloads() async throws -> [DownloadItem] {
         try await send(InterlaceRequest(path: "/api/downloads"))
     }
@@ -64,6 +65,7 @@ public struct InterlaceClient: Sendable {
         try await send(InterlaceRequest(method: .post, path: "/api/downloads/\(Self.component(gid))/resume"))
     }
 
+    /// Ends a download and deletes what has arrived of it.
     @discardableResult
     public func removeDownload(gid: String) async throws -> OperationResponse {
         try await send(InterlaceRequest(method: .delete, path: "/api/downloads/\(Self.component(gid))"))
