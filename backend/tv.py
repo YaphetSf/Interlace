@@ -115,6 +115,8 @@ class TV:
         self._task: asyncio.Task | None = None
         # The start under way, which can take a web video half a minute.
         self._starting: asyncio.Task | None = None
+        # Whether it is known what Kodi does: it is asked once it is there.
+        self._found = False
         self._volume: int | None = None
         self._muted: bool | None = None
         self._on: _Film | None = None
@@ -168,10 +170,11 @@ class TV:
 
     def state(self) -> dict:
         """What GET /api/player answers."""
-        on = self._on if self._known and not self._kodi.away else None
+        away = self._kodi.away or not self._found
+        on = self._on if self._known and not away else None
         state = {
             "active": on is not None,
-            "away": self._kodi.away,
+            "away": away,
             "volume": self._volume,
             "muted": self._muted,
             "people": [],
@@ -246,7 +249,7 @@ class TV:
     async def _play(self, people: Sequence[str], video: Path, position: float | None) -> None:
         by = asyncio.get_running_loop().time() + ANSWER
         async with self._command():
-            await self._save()
+            await self._save(at_rest=True)
             if position is None:
                 position = await run_in_threadpool(bookmarks.place, people, video)
             following = await run_in_threadpool(playlist.of, video)
@@ -286,7 +289,7 @@ class TV:
 
     async def _open(self, web: _Web) -> None:
         async with self._command():
-            await self._save()
+            await self._save(at_rest=True)
             # Through the queue, since Kodi takes an address it is sent alone for music.
             await self._kodi.call("Playlist.Clear", playlistid=VIDEO)
             await self._kodi.call("Playlist.Add", playlistid=VIDEO, item={"file": web.address})
@@ -354,7 +357,7 @@ class TV:
         """Stops what is on, and what is on its way there."""
         async with self._command():
             self._call_off()
-            await self._save()
+            await self._save(at_rest=True)
             player = self._on.player if self._on else VIDEO
             await self._clear()
             await self._end()
@@ -593,11 +596,15 @@ class TV:
             )
             self._due["over"] = monotonic() + WAIT
         self._moving = True
-        if await self._look():
-            await self._line_up()
+        try:
+            if await self._look():
+                await self._line_up()
+        finally:
+            self._found = True
 
     async def _lose(self) -> None:
         """Forgets what is on, but for the sitting's row: with it `_pick_up` goes on."""
+        self._found = False
         await self._save(at_rest=True)
         await self._clear()
         self._due.clear()

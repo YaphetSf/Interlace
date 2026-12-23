@@ -183,6 +183,18 @@ async def test_they_can_go_on_at_the_tv_for_a_while_after_a_stop(home, kodi, tv)
     assert tv.state()["people"] == []
 
 
+async def test_the_phones_hear_where_a_film_was_left(home, kodi, tv):
+    await tv.play(BOTH, home.first)
+    await watched_to(tv, kodi, 30)
+    before = events.revision
+    await tv.play(BOTH, home.film)
+    assert events.revision > before
+    await watched_to(tv, kodi, 40)
+    before = events.revision
+    await tv.stop()
+    assert events.revision > before
+
+
 async def test_it_starts_where_the_one_behind_is(home, kodi, tv):
     bookmarks.save_progress(["ann"], home.first, 60, 100)
     bookmarks.save_progress(["ben"], home.first, 20, 100)
