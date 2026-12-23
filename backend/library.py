@@ -162,6 +162,11 @@ def _is_video(path: Path) -> bool:
     return path.suffix.lower() in VIDEO_EXT and not _SAMPLE.search(path.stem)
 
 
+def is_title(name: str) -> bool:
+    """Whether a file of this name in the downloads folder would be a title."""
+    return Path(name).name == name and "\0" not in name and _is_video(Path(name)) and parse_name(name) is not None
+
+
 def _videos(entry: Path, root: Path) -> list[Path]:
     if entry.name.startswith(".") or root not in entry.resolve().parents or parse_name(entry.name) is None:
         return []

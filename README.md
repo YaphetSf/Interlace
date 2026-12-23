@@ -57,7 +57,7 @@ Kodi, or the filesystem.
 ## Features
 
 - Add downloads by magnet/URL or `.torrent` upload; pause, resume, remove
-- Library listing with directory navigation, file upload and delete
+- A catalog of films and seasons with TMDB's artwork; films and subtitles sent from the phone; deleting
 - Playback: seek, play/pause, stop, volume, mute
 - Online playback from direct MP4/WebM/HLS/DASH URLs and yt-dlp-supported sites
 - 720p/1080p website playback via an ffmpeg copy-mux relay (no video re-encoding)
@@ -83,14 +83,20 @@ and seeking depend on Kodi's handling of the live Matroska stream. Use
 ```
 backend/
   app.py              FastAPI app + REST API
+  auth.py             who a device key is, from Incandenza's registry
+  events.py           what changed, for those who listen
   aria2_client.py     aria2 JSON-RPC client
   kodi_client.py      Kodi JSON-RPC client
   config.py           env-backed configuration
   downloads.py        what is on its way, and how much of it has arrived
   library.py          catalog scanning and metadata cache
+  subtitles.py        subtitle files from a phone: their encoding, name and place
   bookmarks.py        where each person is in what, and who they watch it with
   tv_progress.py      bookmarks of whoever is watching the TV
+  stream_resolver.py  what a web page's video is, by yt-dlp
+  stream_relay.py     ffmpeg joining a web video's picture and sound for Kodi
   store.py            library.db: schema and connection
+  media.py            what ffprobe says about a file
   tmdb.py             TMDB metadata and art client
   doctor.py           CLI diagnostics
   pyproject.toml      Python project metadata + ruff config
@@ -109,14 +115,16 @@ Authorization: Bearer <key>
 ```
 
 Missing, unknown or revoked keys return HTTP 401 with
-`{"detail": "device key required"}`. The peer address, Host and `X-Incandenza`
-header do not decide access.
+`{"detail": "device key required"}`, a known key that is neither an admin's nor
+granted `media` 403 with `{"detail": "service not granted"}`. The peer address,
+Host and `X-Incandenza` header do not decide access.
 
 The verifier reads `~/.config/incandenza/devices.toml` at startup and reloads it
 when its mtime changes. Set `INCANDENZA_DEVICES` to use another path. The registry
-stores each device's name, SHA-256 key hash and admin flag; Incandenza's hub owns
-its add/revoke commands. Removing a device refuses its next request. A missing
-or invalid registry refuses all device keys.
+stores each device's name, SHA-256 key hash, admin flag, the `services` it was
+granted and the `person` it belongs to; Incandenza's hub owns its add, grant and
+revoke commands. Removing a device refuses its next request. A missing or invalid
+registry refuses all device keys.
 
 Kodi fetches `GET` / `HEAD /api/stream/relay/{token}` without a device key; those
 routes accept only loopback peers and return HTTP 403 otherwise. Keep
@@ -125,7 +133,7 @@ routes accept only loopback peers and return HTTP 403 otherwise. Keep
 
 ```bash
 curl -H "Authorization: Bearer $INCANDENZA_KEY" http://<lan-ip>:8000/api/health
-curl -H "Authorization: Bearer $INCANDENZA_KEY" http://<lan-ip>:8000/api/status
+curl -H "Authorization: Bearer $INCANDENZA_KEY" http://<lan-ip>:8000/api/catalog
 ```
 
 ## Configuration reference
@@ -146,12 +154,12 @@ curl -H "Authorization: Bearer $INCANDENZA_KEY" http://<lan-ip>:8000/api/status
 | `STREAM_RESOLVE_TIMEOUT` | website URL resolution timeout in seconds |
 | `STREAM_USER_AGENT` | browser User-Agent used when resolving website videos |
 | `STREAM_COOKIES_FILE` | optional Netscape cookies file for authenticated sites |
+| `STREAM_IMPERSONATE` | the browser yt-dlp passes for (default `chrome`) |
 | `STREAM_RELAY_BASE_URL` | loopback URL Kodi uses to reach Interlace's local stream relay (default `http://127.0.0.1:8000`) |
 | `STREAM_RELAY_TTL` | seconds an unused relay URL remains valid |
 | `STREAM_RELAY_INITIAL_BUFFER` | seconds of initial high-quality stream buffer |
 | `STREAM_RELAY_READ_RATE` | relay input speed multiplier; values above 1 let the buffer recover after network stalls |
 | `CONSOLE_PORT` | the port `doctor` probes (the systemd unit binds `0.0.0.0:8000` itself) |
-| `INTERLACE_VERSION` | reported service version |
 
 ## NPM scripts
 
@@ -217,12 +225,13 @@ Requests carry the device key except for the loopback-only Kodi relay.
 The key also says who is asking: its `name` in `devices.toml` is the person's id, under which their bookmarks
 and subtitle choices are kept, and its `person` what the app calls them. A key without `person` is nobody's.
 
-### Discovery
+An error is `{"detail": "<a sentence for a person>"}`; only a malformed request gets FastAPI's own list.
 
 - `GET /api/health` — liveness check
-- `GET /api/version` — service name and version
-- `GET /api/capabilities` — feature flags, connection modes and header requirements
-- `GET /api/status` — liveness plus disk state and configuration readiness
+
+Until both phones have the app that does without them there are also `GET` and `DELETE /api/library`,
+`POST /api/upload`, `GET /api/thumbnail`, `/api/system`, `/api/version`, `/api/capabilities` and `/api/status`, with the
+settings `UPLOAD_TMP_DIR`, `THUMBNAIL_CACHE_DIR` and `INTERLACE_VERSION`.
 
 ### Downloads
 
@@ -267,12 +276,18 @@ up first, and until that is known it is not listed.
 
 What aria2 refuses answers 400, a `gid` it does not know 404. Without aria2 all of these answer 503.
 
-### Library
+### Uploads
 
-- `GET /api/library?path=` — browse files and directories, returns disk usage
-- `DELETE /api/library` — delete a video file and return the catalog
-- `POST /api/upload` — upload a file into the library
-- `POST /api/upload/subtitle` — upload a subtitle beside `video_path`; without it, attach to what Kodi is playing (a stream's subtitle lives in `UPLOAD_TMP_DIR/subtitles` for a day)
+- `PUT /api/upload?name=Film.mkv` — a video, itself the body of the request; it is a title once it is whole. Answers
+  `{"ok", "filename"}`, 409 when there is a file of that name, 422 when the catalog would not show it, and 507 when the
+  disk is full. One that breaks off or stands still for five minutes leaves nothing behind
+- `POST /api/upload/subtitle` — a `.srt`, `.ass`, `.ssa` or `.vtt` in the multipart field `file`, for the library video
+  in `video_path`, or without that for what is on the TV. Answers
+  `{"ok", "filename", "path", "label", "activated"}`; `activated` is whether the TV shows it now
+
+A subtitle is kept as UTF-8, whatever it came in, as `<the video's name>.<label>` beside its video. The `label` is what
+its name has after the video's, else the language its name ends in (`en`, `zh-Hans`, `chs&eng`), else its whole name; the
+same label again replaces it. That of a web video is kept in `DATA_DIR/subtitles` for a day.
 
 ### Catalog
 
@@ -481,9 +496,6 @@ The subtitle a person picked for a file, with the same `path` rules as progress.
   videos and `.srt .ass .ssa .vtt` subtitles under `DOWNLOAD_DIR`: 403 outside it or
   for any other extension, 404 when missing. The device key goes in the
   `Authorization` header as on every other route.
-
-`GET /api/capabilities` reports these as
-`features.catalog: {"titles": true, "art": <TMDB_TOKEN set>, "progress": true, "fileStreaming": true}`.
 
 ### Playback
 

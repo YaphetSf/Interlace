@@ -204,6 +204,16 @@ public struct InterlaceClient: Sendable {
         try await send(json("/api/subtitle-choice", body: SubtitleChoiceRequest(path: path, subtitle: choice)))
     }
 
+    /// What brings a film to the TV: its file is the body, for `URLSession.uploadTask(with:fromFile:)`, so that a
+    /// background session can send it while the app is away.
+    public func uploadRequest(fileName: String) throws -> URLRequest {
+        guard let transport = transport as? HTTPTransport else { throw InterlaceError.fileUploadUnsupported }
+        return try transport.urlRequest(InterlaceRequest(
+            method: .put, path: "/api/upload", queryItems: [.init(name: "name", value: fileName)],
+            contentType: "application/octet-stream"
+        ))
+    }
+
     /// `progress` gets the fraction of the file sent, from 0 to 1, off the main actor.
     @discardableResult
     public func upload(
@@ -213,6 +223,7 @@ public struct InterlaceClient: Sendable {
         try await upload("/api/upload", fileURL: fileURL, fileName: fileName, fields: [("path", path)], progress: progress)
     }
 
+    /// Without a video it is for what is on the TV, which shows it at once.
     @discardableResult
     public func uploadSubtitle(videoPath: String? = nil, fileName: String, data: Data) async throws -> SubtitleUploadResponse {
         try await multipart(

@@ -53,7 +53,6 @@ NAMES = [
 
 @pytest.fixture(autouse=True)
 def isolated_catalog(monkeypatch, tmp_path):
-    monkeypatch.setattr(config, "DATA_DIR", tmp_path / "data")
     monkeypatch.setattr(config, "TMDB_TOKEN", "")
     monkeypatch.setattr(config, "TMDB_LANGUAGE", "en-US")
     monkeypatch.setattr("media.probe", lambda *args, **kwargs: None)

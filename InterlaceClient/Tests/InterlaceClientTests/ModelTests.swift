@@ -269,7 +269,8 @@ func catalogMediaDecodesHDRAndStreamMetadata(rawValue: String, hdr: HDRFormat) t
     let upload = try decodeFixture("upload", as: UploadResponse.self)
     #expect(upload.ok && upload.filename == "Series/Episode.mkv")
     let subtitle = try decodeFixture("subtitle-upload", as: SubtitleUploadResponse.self)
-    #expect(subtitle.ok && subtitle.filename == "Episode.srt" && !subtitle.activated)
+    #expect(subtitle.ok && subtitle.filename == "Episode.en.srt" && !subtitle.activated)
+    #expect(subtitle.path == "/downloads/Series/Episode.en.srt" && subtitle.label == "en")
 }
 
 @Test func systemAndStreamFixturesDecode() throws {

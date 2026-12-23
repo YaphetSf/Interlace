@@ -1,11 +1,13 @@
 import asyncio
-import codecs
+import errno
 import hashlib
 import logging
+import os
 import secrets
 import shutil
 import tempfile
 import time
+import unicodedata
 from contextlib import asynccontextmanager
 from ipaddress import IPv6Address, ip_address
 from pathlib import Path
@@ -18,6 +20,7 @@ from fastapi.responses import FileResponse, JSONResponse, Response, StreamingRes
 from pydantic import BaseModel, Field
 from starlette.concurrency import run_in_threadpool
 from starlette.middleware.gzip import GZipMiddleware
+from starlette.requests import ClientDisconnect
 
 import auth
 import bookmarks
@@ -25,6 +28,7 @@ import config
 import downloads
 import events
 import library as catalog_library
+import subtitles
 from aria2_client import Aria2Away
 from auth import Device, require_device
 from kodi_client import Kodi
@@ -42,48 +46,8 @@ logging.basicConfig(level=logging.INFO, format="%(asctime)s [%(levelname)s] %(na
 logging.getLogger("httpx").setLevel(logging.WARNING)
 logger = logging.getLogger("interlace")
 
-_SUBTITLE_ENCODINGS = ("utf-8-sig", "gb18030", "big5", "cp1252", "latin-1")
-_STREAM_SUBTITLE_TTL = 24 * 3600
-
-
-def _stream_subtitle_path(name: str) -> Path:
-    directory = config.UPLOAD_TMP_DIR / "subtitles"
-    directory.mkdir(parents=True, exist_ok=True)
-    cutoff = time.time() - _STREAM_SUBTITLE_TTL
-    for old in directory.iterdir():
-        if old.stat().st_mtime < cutoff:
-            old.unlink(missing_ok=True)
-    return directory / f"{secrets.token_hex(4)}.{name}"
-
-
-def _decode_subtitle_to_utf8(raw: bytes) -> str:
-    for bom, encoding in (
-        (codecs.BOM_UTF32_LE, "utf-32"),
-        (codecs.BOM_UTF32_BE, "utf-32"),
-        (codecs.BOM_UTF16_LE, "utf-16"),
-        (codecs.BOM_UTF16_BE, "utf-16"),
-    ):
-        if raw.startswith(bom):
-            return raw.decode(encoding)
-
-    sample = raw[:512]
-    if len(sample) >= 16:
-        even = sample[::2].count(0) / len(sample[::2])
-        odd = sample[1::2].count(0) / len(sample[1::2])
-        if odd > 0.3 and even < 0.05:
-            return raw.decode("utf-16-le")
-        if even > 0.3 and odd < 0.05:
-            return raw.decode("utf-16-be")
-
-    for encoding in _SUBTITLE_ENCODINGS:
-        try:
-            text = raw.decode(encoding)
-        except UnicodeDecodeError:
-            continue
-        if "\x00" in text:
-            raise UnicodeError("Subtitle contains NUL characters")
-        return text
-    return raw.decode("utf-8", errors="replace")
+# Seconds an upload may stand still. A phone that has gone out of reach never says so.
+UPLOAD_IDLE = 300
 
 
 def configure_upload_temp_dir():
@@ -96,6 +60,8 @@ def configure_upload_temp_dir():
 @asynccontextmanager
 async def lifespan(app: FastAPI):
     configure_upload_temp_dir()
+    for part in config.DOWNLOAD_DIR.glob(".upload-*.part"):
+        part.unlink()
     logger.info("starting interlace, version=%s", config.INTERLACE_VERSION)
     background = [asyncio.create_task(catalog_library.keep_up()), asyncio.create_task(downloads.watch())]
     yield
@@ -510,51 +476,83 @@ def upload_file(path: str = Form(""), file: UploadFile = File(...)):
         raise HTTPException(status_code=500, detail=str(e))
 
 
+def sent_name(name: str) -> str:
+    """The name of a file from a phone. Apple writes an accent as a character of its own, the rest of the world and
+    TMDB with its letter."""
+    return unicodedata.normalize("NFC", name)
+
+
+@api.put("/api/upload")
+async def upload_film(name: str, request: Request):
+    """Takes a video as the body of the request. The catalog sees it once it is whole."""
+    name = sent_name(name)
+    if not catalog_library.is_title(name):
+        raise HTTPException(422, "Only videos can be uploaded")
+    if len(name.encode()) > 255:
+        raise HTTPException(422, "That name is too long")
+    taken = HTTPException(409, f"{name} is already there")
+    full = HTTPException(507, "The disk is full")
+    if (config.DOWNLOAD_DIR / name).exists():
+        raise taken
+    if int(request.headers.get("content-length", 0)) > shutil.disk_usage(config.DOWNLOAD_DIR).free:
+        raise full
+    part = config.DOWNLOAD_DIR / f".upload-{secrets.token_hex(8)}.part"
+    try:
+        with part.open("xb") as file:
+            async with asyncio.timeout(UPLOAD_IDLE) as idle:
+                async for chunk in request.stream():
+                    idle.reschedule(asyncio.get_running_loop().time() + UPLOAD_IDLE)
+                    await run_in_threadpool(file.write, chunk)
+        # Unlike a rename it never replaces a film that came meanwhile.
+        os.link(part, config.DOWNLOAD_DIR / name)
+    except (ClientDisconnect, TimeoutError) as error:
+        logger.warning("upload of %r broke off", name)
+        raise HTTPException(400, "The upload broke off") from error
+    except FileExistsError as error:
+        raise taken from error
+    except OSError as error:
+        if error.errno == errno.ENOSPC:
+            raise full from error
+        raise
+    finally:
+        part.unlink(missing_ok=True)
+    events.changed("catalog")
+    catalog_library.wake()
+    return {"ok": True, "filename": name}
+
+
 @api.post("/api/upload/subtitle")
 async def upload_subtitle(file: UploadFile = File(...), video_path: str | None = Form(None)):
+    """Keeps a subtitle for a video of the library, or for what is playing, and shows it when that is on the TV."""
+    name = sent_name(Path(file.filename or "").name)
+    if Path(name).suffix.lower() not in _SUBTITLE_SUFFIXES:
+        raise HTTPException(400, "Only .srt, .ass, .ssa and .vtt files are subtitles")
+    if video_path is not None:
+        video = library_video(video_path)
+        playing = str(video)
+    else:
+        try:
+            playing = await kodi.playing_file()
+        except Exception as error:
+            logger.warning("Kodi does not say what is playing: %s", error)
+            raise HTTPException(503, "Kodi isn't running") from error
+        if playing is None:
+            raise HTTPException(409, "Nothing is playing")
+        # A stream has no folder where its subtitle could lie.
+        video = Path(playing) if catalog_library.title_of(playing) and Path(playing).is_file() else None
     try:
-        root = config.DOWNLOAD_DIR.resolve()
-        if video_path is None:
-            try:
-                kodi_file = await kodi.playing_file()
-            except Exception as e:
-                raise HTTPException(502, f"kodi: {e}")
-            if kodi_file is None:
-                raise HTTPException(status_code=409, detail="Nothing is playing.")
-            video_p = Path(kodi_file).resolve() if kodi_file.startswith("/") else None
-            if video_p is not None and (root not in video_p.parents or not video_p.exists()):
-                video_p = None
-        else:
-            video_p = library_path(video_path)
-            if not video_p.exists():
-                raise HTTPException(status_code=404, detail="Video file not found.")
-            kodi_file = str(video_p)
-
-        name = Path(file.filename or "").name
-        sub_ext = Path(name).suffix.lower()
-        if sub_ext not in _SUBTITLE_SUFFIXES:
-            raise HTTPException(status_code=400, detail="Invalid subtitle format. Only .srt, .ass, .ssa, and .vtt are allowed.")
-
-        # A library video keeps its subtitle beside it so Kodi loads it on every play.
-        target_sub_path = video_p.with_suffix(sub_ext) if video_p is not None else _stream_subtitle_path(name)
-        try:
-            text = _decode_subtitle_to_utf8(await file.read())
-        except UnicodeError as e:
-            raise HTTPException(status_code=400, detail=f"Invalid subtitle encoding: {e}")
-        with target_sub_path.open("wb") as buffer:
-            await run_in_threadpool(buffer.write, text.encode("utf-8"))
-
-        try:
-            activated = await kodi.add_subtitle(kodi_file, str(target_sub_path))
-        except Exception as e:
-            logger.warning("subtitle saved but Kodi could not load %s: %s", target_sub_path, e)
-            activated = False
-
-        return {"ok": True, "filename": target_sub_path.name, "activated": activated}
-    except HTTPException:
-        raise
-    except Exception as e:
-        raise HTTPException(status_code=500, detail=str(e))
+        path, label = await run_in_threadpool(subtitles.save, name, await file.read(), video)
+    except UnicodeError as error:
+        logger.warning("subtitle %r is no text: %s", name, error)
+        raise HTTPException(400, "There is no text in that file") from error
+    if video is not None:
+        events.changed("catalog")
+    try:
+        activated = await kodi.add_subtitle(playing, str(path))
+    except Exception as error:
+        logger.warning("Kodi could not load the subtitle %s: %s", path, error)
+        activated = False
+    return {"ok": True, "filename": path.name, "path": str(path), "label": label, "activated": activated}
 
 
 # ---------- thumbnails ----------

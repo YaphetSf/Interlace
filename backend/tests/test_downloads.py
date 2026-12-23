@@ -34,7 +34,6 @@ def root(tmp_path, monkeypatch):
     root = (tmp_path / "downloads").resolve()
     root.mkdir()
     monkeypatch.setattr(config, "DOWNLOAD_DIR", root)
-    monkeypatch.setattr(config, "DATA_DIR", tmp_path / "data")
     monkeypatch.setattr("library.shutil.disk_usage", lambda path: SimpleNamespace(total=100, free=40))
     return root
 

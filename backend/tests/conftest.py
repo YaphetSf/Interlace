@@ -39,8 +39,10 @@ def device_registry(monkeypatch, tmp_path):
 
 
 @pytest.fixture(autouse=True)
-def no_aria2(monkeypatch):
-    """No test reaches an aria2 that runs here."""
+def isolated(monkeypatch, tmp_path):
+    """No test writes into the home folder, or reaches an aria2 that runs here."""
+    monkeypatch.setattr("config.DATA_DIR", tmp_path / "data")
+    monkeypatch.setattr("config.DOWNLOAD_DIR", tmp_path / "downloads")
     monkeypatch.setattr("downloads.aria2.url", "http://127.0.0.1:1/jsonrpc")
     monkeypatch.setattr("downloads.listed", [])
     monkeypatch.setattr("library.arriving", {})

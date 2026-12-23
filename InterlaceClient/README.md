@@ -37,6 +37,10 @@ has arrived of it.
 `HTTPTransport.fileRequest(path:)` builds an authenticated request for file streaming.
 Only `HTTPTransport` streams files; a watch relay cannot.
 
+`uploadRequest(fileName:)` is the request that brings a film to the TV. The app gives it with the file to
+`uploadTask(with:fromFile:)` of a session of its own, a background one, so that the film goes on its way while
+the app is away. 409 means that a file of that name is there, 507 that the disk is full.
+
 `upload(fileURL:to:fileName:progress:)` requires `FileUploadTransport`, which `HTTPTransport`
 implements. HTTP uploads stream the multipart headers, the file in chunks, and the
 closing boundary as the request body, so they need no copy of the file; `progress`
@@ -44,7 +48,8 @@ gets the fraction sent. Cancelling the calling Task cancels the upload and throw
 `CancellationError`.
 Torrent and subtitle uploads also accept `Data` for a relay, or a file URL for
 streaming. A subtitle upload without `videoPath` attaches to whatever Kodi is
-playing, library file or online stream. There is no in-memory video upload API.
+playing, library file or online stream; `label` is what the catalog calls it from then on, and the same label
+again replaces it. There is no in-memory video upload API.
 
 Response models and transport values are `Sendable`. Client calls can be made
 from a main-actor app, and actor-based relays can conform to `Transport`.

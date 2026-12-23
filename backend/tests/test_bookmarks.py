@@ -27,7 +27,6 @@ def home(monkeypatch, tmp_path, device_registry):
         (root / SHOW / name).write_bytes(b"episode")
     (root / FILM).write_bytes(b"film")
     monkeypatch.setattr(config, "DOWNLOAD_DIR", root)
-    monkeypatch.setattr(config, "DATA_DIR", tmp_path / "data")
     monkeypatch.setattr(config, "TMDB_TOKEN", "")
     monkeypatch.setattr("media.probe", lambda *args, **kwargs: None)
     write_registry(

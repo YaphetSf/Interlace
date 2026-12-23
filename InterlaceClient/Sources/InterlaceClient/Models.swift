@@ -461,6 +461,10 @@ public struct UploadResponse: Codable, Equatable, Sendable {
 public struct SubtitleUploadResponse: Codable, Equatable, Sendable {
     public let ok: Bool
     public let filename: String
+    /// Where it lies now, and what the catalog calls it.
+    public let path: String
+    public let label: String
+    /// Whether the TV shows it.
     public let activated: Bool
 }
 

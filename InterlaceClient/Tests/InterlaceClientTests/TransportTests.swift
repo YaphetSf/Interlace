@@ -74,6 +74,7 @@ import Testing
     await #expect(throws: InterlaceError.fileUploadUnsupported) {
         try await client.upload(fileURL: URL(fileURLWithPath: "/film.mkv"))
     }
+    #expect(throws: InterlaceError.fileUploadUnsupported) { try client.uploadRequest(fileName: "film.mkv") }
 }
 
 private struct Echo: Decodable {
@@ -236,6 +237,19 @@ private func configuration(_ protocolClass: AnyClass = EchoProtocol.self) -> URL
     #expect(request.value(forHTTPHeaderField: "Authorization") == "Bearer file-key")
     #expect(request.value(forHTTPHeaderField: "Accept") == "*/*")
     #expect(request.httpBody == nil && request.value(forHTTPHeaderField: "Content-Type") == nil)
+}
+
+@Test func uploadRequestsCarryTheNameAndTheKey() throws {
+    let client = InterlaceClient(configuration: configuration(), key: { "upload-key" }) {
+        InterlaceEndpoint(url: URL(string: "https://example.test/proxy/")!)
+    }
+    let request = try client.uploadRequest(fileName: "Am\u{E9}lie & Co. 100%+ (2001).mkv")
+    #expect(request.url?.absoluteString
+        == "https://example.test/proxy/api/upload?name=Am%C3%A9lie%20%26%20Co.%20100%25%2B%20(2001).mkv")
+    #expect(request.httpMethod == "PUT")
+    #expect(request.value(forHTTPHeaderField: "Authorization") == "Bearer upload-key")
+    #expect(request.value(forHTTPHeaderField: "Content-Type") == "application/octet-stream")
+    #expect(request.httpBody == nil && request.httpBodyStream == nil)
 }
 
 @Test func malformedPathsProduceAnErrorInsteadOfTrappingFoundation() throws {

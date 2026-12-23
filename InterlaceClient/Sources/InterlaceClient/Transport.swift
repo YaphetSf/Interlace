@@ -4,6 +4,7 @@ public struct InterlaceRequest: Codable, Equatable, Sendable {
     public enum Method: String, Codable, Sendable {
         case get = "GET"
         case post = "POST"
+        case put = "PUT"
         case delete = "DELETE"
     }
 
