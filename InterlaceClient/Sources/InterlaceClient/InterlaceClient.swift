@@ -246,8 +246,43 @@ public struct InterlaceClient: Sendable {
         )))
     }
 
+    /// That second of a video, 1280 pixels wide, as a JPEG.
+    public func frame(path: String, at seconds: Double) async throws -> Data {
+        try Self.checked(await transport.perform(InterlaceRequest(
+            path: "/api/frame", queryItems: [.init(name: "path", value: path), .init(name: "at", value: String(seconds))]
+        )))
+    }
+
+    /// A video's strip once `CatalogFile.strip` says it is made: 60 pictures of 320 x 180 in one JPEG, ten across and
+    /// six down, each from the middle of its sixtieth of the video.
+    public func strip(path: String) async throws -> Data {
+        try Self.checked(await transport.perform(InterlaceRequest(
+            path: "/api/strip", queryItems: [.init(name: "path", value: path)]
+        )))
+    }
+
+    /// The player, the downloads and the catalog's revision: each at once, and again whenever it changes. Ends by
+    /// throwing when the connection drops; the caller decides when to follow again. Needs an `EventTransport`.
+    public func events() -> AsyncThrowingStream<InterlaceChange, any Error> {
+        AsyncThrowingStream { continuation in
+            let task = Task {
+                do {
+                    guard let transport = transport as? any EventTransport else { throw InterlaceError.invalidRequest }
+                    var framer = EventFramer()
+                    for try await byte in try await transport.stream(InterlaceRequest(path: "/api/events")) {
+                        if let change = try framer.consume(byte) { continuation.yield(change) }
+                    }
+                    throw InterlaceError.disconnected
+                } catch {
+                    continuation.finish(throwing: error)
+                }
+            }
+            continuation.onTermination = { _ in task.cancel() }
+        }
+    }
+
     /// Plays a video on the TV for these people, for whoever last watched the title there when there are none,
-    /// from `position` or from where the one furthest back is.
+    /// from `position` or from where the one furthest back is. Returns once it is on, and throws when the TV can't.
     @discardableResult
     public func play(path: String, people: [String] = [], position: Double? = nil) async throws -> OperationResponse {
         try await send(json("/api/play", body: PlayRequest(path: path, people: people, position: position)))
@@ -273,6 +308,18 @@ public struct InterlaceClient: Sendable {
         try await send(InterlaceRequest(method: .post, path: "/api/player/playpause"))
     }
 
+    @discardableResult
+    public func setPaused(_ paused: Bool) async throws -> OperationResponse {
+        try await send(json("/api/player/paused", body: PausedRequest(paused: paused)))
+    }
+
+    /// Whether the TV stops after the file that is on.
+    @discardableResult
+    public func stopAfterThis(_ last: Bool) async throws -> OperationResponse {
+        try await send(json("/api/player/last", body: LastRequest(last: last)))
+    }
+
+    /// Stops what is on, and what is on its way there.
     @discardableResult
     public func stop() async throws -> OperationResponse {
         try await send(InterlaceRequest(method: .post, path: "/api/player/stop"))
@@ -313,14 +360,16 @@ public struct InterlaceClient: Sendable {
         try await send(json("/api/player/subtitle", body: SubtitleRequest(value: selection)))
     }
 
+    /// Moves the subtitles against the picture, 25 ms a step.
     @discardableResult
-    public func subtitleDelay(_ direction: DelayDirection) async throws -> OperationResponse {
-        try await send(json("/api/player/subtitle-delay", body: DelayRequest(direction: direction)))
+    public func subtitleDelay(_ direction: DelayDirection, steps: Int = 1) async throws -> OperationResponse {
+        try await send(json("/api/player/subtitle-delay", body: DelayRequest(direction: direction, steps: steps)))
     }
 
+    /// Moves the sound against the picture, 25 ms a step.
     @discardableResult
-    public func audioDelay(_ direction: DelayDirection) async throws -> OperationResponse {
-        try await send(json("/api/player/audio-delay", body: DelayRequest(direction: direction)))
+    public func audioDelay(_ direction: DelayDirection, steps: Int = 1) async throws -> OperationResponse {
+        try await send(json("/api/player/audio-delay", body: DelayRequest(direction: direction, steps: steps)))
     }
 
     private func send<Response: Decodable>(_ request: InterlaceRequest) async throws -> Response {
@@ -394,10 +443,12 @@ private struct ProgressRequest: Encodable {
 }
 private struct SubtitleChoiceRequest: Encodable { let path: String; let subtitle: SubtitleChoice }
 private struct StreamRequest: Encodable { let url: String; let quality: StreamQuality }
+private struct PausedRequest: Encodable { let paused: Bool }
+private struct LastRequest: Encodable { let last: Bool }
 private struct SeekRequest: Encodable { let percentage: Double }
 private struct SkipRequest: Encodable { let seconds: Int }
 private struct VolumeRequest: Encodable { let level: Int }
 private struct MuteRequest: Encodable { let muted: Bool }
 private struct IndexRequest: Encodable { let index: Int }
 private struct SubtitleRequest: Encodable { let value: SubtitleSelection }
-private struct DelayRequest: Encodable { let direction: DelayDirection }
+private struct DelayRequest: Encodable { let direction: DelayDirection; let steps: Int }

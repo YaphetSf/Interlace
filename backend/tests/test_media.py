@@ -39,12 +39,13 @@ def sample(transfer=None, side_data=None, profile="Main 10", pixel="yuv420p10le"
                 "disposition": {"default": 0},
             },
             {
+                "index": 4,
                 "codec_type": "subtitle",
                 "codec_name": "hdmv_pgs_subtitle",
                 "tags": {"language": "chi", "title": "Chinese"},
                 "disposition": {"forced": 1},
             },
-            {"codec_type": "subtitle", "codec_name": "subrip", "tags": {"language": "eng"}},
+            {"index": 5, "codec_type": "subtitle", "codec_name": "subrip", "tags": {"language": "eng"}},
         ],
     }
 
@@ -74,8 +75,8 @@ def test_media_streams_and_hdr(transfer, side_data, expected):
             {"codec": "aac", "channels": 2, "language": None, "title": "Commentary", "atmos": False, "default": False},
         ],
         "subtitles": [
-            {"codec": "hdmv_pgs_subtitle", "language": "chi", "title": "Chinese", "forced": True},
-            {"codec": "subrip", "language": "eng", "title": None, "forced": False},
+            {"index": 4, "codec": "hdmv_pgs_subtitle", "language": "chi", "title": "Chinese", "forced": True},
+            {"index": 5, "codec": "subrip", "language": "eng", "title": None, "forced": False},
         ],
     }
 

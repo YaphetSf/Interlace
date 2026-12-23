@@ -497,8 +497,19 @@ public struct SystemInfo: Codable, Equatable, Sendable {
     public let uptime: Int
 }
 
+/// What `InterlaceClient.events()` tells.
+public enum InterlaceChange: Equatable, Sendable {
+    case player(PlayerState)
+    case downloads([DownloadItem])
+    /// The catalog is another one now, to be read when its `revision` is not this.
+    case catalog(revision: Int)
+}
+
+/// What the TV does, as of `received`.
 public struct PlayerState: Codable, Equatable, Sendable {
     public let active: Bool
+    /// Kodi does not answer.
+    public let away: Bool
     public let playerID: Int?
     public let title: String?
     public let file: String?
@@ -517,13 +528,29 @@ public struct PlayerState: Codable, Equatable, Sendable {
     public let subtitleEnabled: Bool
     /// Whose bookmarks move with it.
     public let people: [String]
+    /// It stops after this file.
+    public let last: Bool
+    /// What follows by itself.
+    public let next: PlayerNext?
+    /// nil when nothing is on.
+    public let source: PlayerSource?
+    /// A web video's, as `1080p`.
+    public let quality: String?
+    /// When `time` was so.
+    public let received: Date
+
+    /// Seconds into the file at `date`.
+    public func position(at date: Date) -> Double {
+        let now = max(time + max(date.timeIntervalSince(received), 0) * speed, 0)
+        return totalTime > 0 ? min(now, totalTime) : now
+    }
 
     public var currentAudioIndex: Int? { currentAudioStream?.index }
     public var currentVideoIndex: Int? { currentVideoStream?.index }
     public var currentSubtitleIndex: Int? { currentSubtitle?.index }
 
     enum CodingKeys: String, CodingKey {
-        case active, title, file, percentage, time, speed, volume, muted, subtitles, people
+        case active, away, title, file, percentage, time, speed, volume, muted, subtitles, people, last, next, source, quality
         case playerID = "playerid"
         case totalTime = "totaltime"
         case audioStreams = "audiostreams"
@@ -537,6 +564,7 @@ public struct PlayerState: Codable, Equatable, Sendable {
     public init(from decoder: any Decoder) throws {
         let values = try decoder.container(keyedBy: CodingKeys.self)
         active = try values.decode(Bool.self, forKey: .active)
+        away = try values.decodeIfPresent(Bool.self, forKey: .away) ?? false
         playerID = try values.decodeIfPresent(Int.self, forKey: .playerID)
         title = try values.decodeIfPresent(String.self, forKey: .title)
         file = try values.decodeIfPresent(String.self, forKey: .file)
@@ -554,12 +582,36 @@ public struct PlayerState: Codable, Equatable, Sendable {
         currentSubtitle = try Self.current(values, key: .currentSubtitle)
         subtitleEnabled = try values.decodeIfPresent(Bool.self, forKey: .subtitleEnabled) ?? false
         people = try values.decode([String].self, forKey: .people)
+        last = try values.decodeIfPresent(Bool.self, forKey: .last) ?? false
+        next = try values.decodeIfPresent(PlayerNext.self, forKey: .next)
+        source = try values.decodeIfPresent(PlayerSource.self, forKey: .source)
+        quality = try values.decodeIfPresent(String.self, forKey: .quality)
+        received = .now
     }
 
     private static func current(_ values: KeyedDecodingContainer<CodingKeys>, key: CodingKeys) throws -> MediaStream? {
         let stream = try values.decodeIfPresent(MediaStream.self, forKey: key)
         return stream?.index == nil ? nil : stream
     }
+}
+
+public enum PlayerSource: String, Codable, Equatable, Sendable {
+    case file, web
+    /// A source newer than this client.
+    case other
+
+    public init(from decoder: any Decoder) throws {
+        self = Self(rawValue: try decoder.singleValueContainer().decode(String.self)) ?? .other
+    }
+}
+
+/// The file after the one that is on; the last three are an episode's.
+public struct PlayerNext: Codable, Equatable, Sendable {
+    public let path: String
+    public let title: String
+    public let season: Int?
+    public let episode: Int?
+    public let episodeTitle: String?
 }
 
 public struct MediaStream: Codable, Equatable, Hashable, Identifiable, Sendable {

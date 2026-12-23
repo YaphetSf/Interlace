@@ -25,6 +25,7 @@ import auth
 import bookmarks
 import config
 import events
+import frames
 import media
 import tmdb
 from store import database
@@ -268,7 +269,7 @@ def _file(path: Path, media_cache: dict) -> dict:
         "airDate": None,
         "runtime": None,
         "still": False,
-        "strip": False,
+        "strip": frames.strip(path).is_file(),
         "media": json.loads(probed["metadata"]) if current and probed["metadata"] and fraction is None else None,
         "subtitles": subtitles,
         "progress": {},

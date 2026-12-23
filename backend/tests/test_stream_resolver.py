@@ -1,14 +1,51 @@
+"""What a web address plays, and what the site is asked for."""
+
 import json
 
 import pytest
 
-import config
+import stream_resolver
 from stream_resolver import (
+    Input,
     StreamResolutionError,
+    Video,
     is_direct_stream_url,
+    kodi_address,
     resolve_stream,
     validate_public_url,
 )
+
+
+@pytest.fixture
+def public(monkeypatch):
+    """Every address counts as one on the internet, without asking for it."""
+
+    async def public_url(url):
+        return url
+
+    monkeypatch.setattr(stream_resolver, "validate_public_url", public_url)
+
+
+@pytest.fixture
+def yt_dlp(monkeypatch, public):
+    """Has yt-dlp answer with this, and gives what it was started with."""
+    commands = []
+
+    def answer(info, returncode=0, stderr=b""):
+        class Process:
+            async def communicate(self):
+                self.returncode = returncode
+                return json.dumps(info).encode(), stderr
+
+        async def start(*command, **kwargs):
+            commands.append(command)
+            return Process()
+
+        monkeypatch.setattr(stream_resolver.asyncio, "create_subprocess_exec", start)
+        return commands
+
+    monkeypatch.setattr(stream_resolver.config, "YT_DLP_PATH", "")
+    return answer
 
 
 def test_direct_stream_detection():
@@ -18,165 +55,117 @@ def test_direct_stream_detection():
 
 
 async def test_missing_scheme_is_normalized():
-    assert await validate_public_url("93.184.216.34/video.mp4") == (
-        "https://93.184.216.34/video.mp4"
+    assert await validate_public_url("93.184.216.34/video.mp4") == "https://93.184.216.34/video.mp4"
+
+
+@pytest.mark.parametrize(
+    ("url", "words"),
+    [
+        ("http://127.0.0.1/video.mp4", "private network"),
+        ("http://nas.local/video.mp4", "private network"),
+        ("ftp://93.184.216.34/video.mp4", "Only links to web pages"),
+        ("https://user:secret@93.184.216.34/video.mp4", "password"),
+        ("https://www.yfsp.tv/play/1", "don't play here"),
+    ],
+)
+async def test_links_that_do_not_play(monkeypatch, url, words):
+    if "yfsp" in url:
+
+        async def public_url(url):
+            return url
+
+        monkeypatch.setattr(stream_resolver, "validate_public_url", public_url)
+    with pytest.raises(StreamResolutionError, match=words):
+        await resolve_stream(url)
+
+
+async def test_a_link_to_a_video_is_named_by_its_host(public):
+    url = "https://www.example.com/video.mp4"
+    assert await resolve_stream(url) == Video("example.com", "direct", None, 0, (Input(url),))
+
+
+async def test_a_page_with_one_stream(yt_dlp):
+    commands = yt_dlp(
+        {
+            "url": "https://media.example.com/video.mp4",
+            "title": "Example video",
+            "extractor_key": "Example",
+            "height": 480,
+            "duration": 61,
+            "http_headers": {"User-Agent": "yt", "Referer": "https://example.com/", "Sec-Fetch-Mode": "navigate"},
+        }
+    )
+    video = await resolve_stream("https://example.com/watch/123", "compatible")
+    (source,) = video.inputs
+    assert video == Video("Example video", "Example", "480p", 61, (source,))
+    address, own = kodi_address(source).rsplit("&verifypeer=", 1)
+    assert address == (
+        "https://media.example.com/video.mp4"
+        "|User-Agent=yt&Referer=https%3A//example.com/&Sec-Fetch-Mode=navigate"
+    )
+    # Kodi spoils one it knows from before.
+    assert own != "false" and kodi_address(source) != kodi_address(source)
+    assert kodi_address(Input("https://media.example.com/video.mp4")).startswith("https://media.example.com/video.mp4|verifypeer=")
+    (command,) = commands
+    assert command[-2:] == ("--", "https://example.com/watch/123")
+    assert command[command.index("--js-runtimes") + 1] == "node"
+
+
+async def test_a_picture_and_a_sound_keep_their_own_headers_and_cookies(yt_dlp):
+    yt_dlp(
+        {
+            "title": "HD video",
+            "extractor_key": "Example",
+            "http_headers": {"User-Agent": "neither"},
+            "requested_formats": [
+                {
+                    "url": "https://picture.example.com/video.mp4",
+                    "height": 1080,
+                    "http_headers": {"User-Agent": "picture"},
+                    "cookies": "token=a1; Domain=.example.com; Path=/; Secure; Expires=1799999999; other=b2; Path=/",
+                },
+                {"url": "https://sound.example.com/audio.m4a", "http_headers": {"User-Agent": "sound"}},
+            ],
+        }
+    )
+    video = await resolve_stream("https://example.com/watch/hd", "1080p")
+    assert (video.quality, video.duration) == ("1080p", 0)
+    assert video.inputs == (
+        Input("https://picture.example.com/video.mp4", {"User-Agent": "picture", "Cookie": "token=a1; other=b2"}),
+        Input("https://sound.example.com/audio.m4a", {"User-Agent": "sound"}),
     )
 
 
-async def test_resolve_direct_stream(monkeypatch):
-    async def public_url(url):
-        return url
-
-    monkeypatch.setattr("stream_resolver.validate_public_url", public_url)
-    result = await resolve_stream("https://cdn.example.com/video.mp4")
-    assert result == {
-        "mode": "direct",
-        "url": "https://cdn.example.com/video.mp4",
-        "title": "",
-        "source": "direct",
-        "quality": "source",
-    }
+async def test_a_page_without_a_video(yt_dlp, caplog):
+    yt_dlp(None, returncode=1, stderr=b"ERROR: [generic] Unsupported URL")
+    with pytest.raises(StreamResolutionError, match="The link gave no video"):
+        await resolve_stream("https://example.com/about")
+    # Its own words are for the log.
+    assert "Unsupported URL" in caplog.text
+    yt_dlp({"title": "A page with nothing in it"})
+    with pytest.raises(StreamResolutionError, match="The link gave no video"):
+        await resolve_stream("https://example.com/about")
 
 
-async def test_private_url_is_blocked():
-    with pytest.raises(StreamResolutionError, match="private network"):
-        await resolve_stream("http://127.0.0.1/video.mp4")
+async def test_a_quality_there_is_not(public):
+    with pytest.raises(StreamResolutionError, match="There is no such quality"):
+        await resolve_stream("https://example.com/watch/123", "8K")
 
 
-async def test_website_url_is_resolved_with_yt_dlp(monkeypatch):
-    class Process:
-        returncode = 0
-
-        async def communicate(self):
-            return (
-                json.dumps(
-                    {
-                        "url": "https://media.example.com/video.mp4",
-                        "title": "Example video",
-                        "extractor_key": "Example",
-                        "http_headers": {
-                            "User-Agent": "Interlace test",
-                            "Referer": "https://example.com/",
-                            "X-Ignored": "no",
-                        },
-                    }
-                ).encode(),
-                b"",
-            )
-
-    async def public_url(url):
-        return url
-
-    async def subprocess(*args, **kwargs):
-        return Process()
-
-    monkeypatch.setattr("stream_resolver.validate_public_url", public_url)
-    monkeypatch.setattr("stream_resolver.asyncio.create_subprocess_exec", subprocess)
-    monkeypatch.setattr("stream_resolver.config.YT_DLP_PATH", "")
-
-    result = await resolve_stream("https://example.com/watch/123")
-    assert result["mode"] == "direct"
-    assert result["title"] == "Example video"
-    assert result["source"] == "Example"
-    assert result["url"].startswith("https://media.example.com/video.mp4|")
-    assert "User-Agent=Interlace%20test" in result["url"]
-    assert "X-Ignored" not in result["url"]
-
-
-async def test_configured_yt_dlp_path_must_exist(monkeypatch):
-    async def public_url(url):
-        return url
-
-    monkeypatch.setattr("stream_resolver.validate_public_url", public_url)
-    monkeypatch.setattr("stream_resolver.shutil.which", lambda _: None)
-    monkeypatch.setattr("stream_resolver.config.YT_DLP_PATH", "/missing/yt-dlp")
-
-    with pytest.raises(StreamResolutionError, match="configured path"):
+async def test_a_site_that_takes_too_long(monkeypatch, public, tmp_path):
+    slow = tmp_path / "yt-dlp"
+    slow.write_text("#!/bin/sh\nexec sleep 5\n")
+    slow.chmod(0o755)
+    monkeypatch.setattr(stream_resolver.config, "YT_DLP_PATH", str(slow))
+    monkeypatch.setattr(stream_resolver.config, "STREAM_RESOLVE_TIMEOUT", 0.05)
+    with pytest.raises(StreamResolutionError, match="took too long"):
         await resolve_stream("https://example.com/watch/123")
 
 
-async def test_high_quality_returns_relay_inputs(monkeypatch):
-    class Process:
-        returncode = 0
-
-        async def communicate(self):
-            return (
-                json.dumps(
-                    {
-                        "title": "HD video",
-                        "extractor_key": "Example",
-                        "http_headers": {"User-Agent": "Interlace test"},
-                        "requested_formats": [
-                            {
-                                "url": "https://media.example.com/video.mp4",
-                                "vcodec": "avc1.640028",
-                                "acodec": "none",
-                                "height": 1080,
-                            },
-                            {
-                                "url": "https://media.example.com/audio.m4a",
-                                "vcodec": "none",
-                                "acodec": "mp4a.40.2",
-                            },
-                        ],
-                    }
-                ).encode(),
-                b"",
-            )
-
-    async def public_url(url):
-        return url
-
-    async def subprocess(*args, **kwargs):
-        return Process()
-
-    monkeypatch.setattr("stream_resolver.validate_public_url", public_url)
-    monkeypatch.setattr("stream_resolver.asyncio.create_subprocess_exec", subprocess)
-    monkeypatch.setattr("stream_resolver.config.YT_DLP_PATH", "")
-
-    result = await resolve_stream("https://example.com/watch/hd", "1080p")
-    assert result["mode"] == "relay"
-    assert result["video_url"] == "https://media.example.com/video.mp4"
-    assert result["audio_url"] == "https://media.example.com/audio.m4a"
-    assert result["quality"] == "1080p"
-
-
-async def test_default_user_agent_is_added_to_relay_headers(monkeypatch):
-    class Process:
-        returncode = 0
-
-        async def communicate(self):
-            return (
-                json.dumps(
-                    {
-                        "requested_formats": [
-                            {
-                                "url": "https://media.example.com/video.mp4",
-                                "vcodec": "avc1",
-                                "acodec": "none",
-                                "height": 720,
-                            },
-                            {
-                                "url": "https://media.example.com/audio.m4a",
-                                "vcodec": "none",
-                                "acodec": "aac",
-                            },
-                        ],
-                    }
-                ).encode(),
-                b"",
-            )
-
-    async def public_url(url):
-        return url
-
-    async def subprocess(*args, **kwargs):
-        return Process()
-
-    monkeypatch.setattr("stream_resolver.validate_public_url", public_url)
-    monkeypatch.setattr("stream_resolver.asyncio.create_subprocess_exec", subprocess)
-    result = await resolve_stream("https://example.com/video", "720p")
-    assert result["headers"]["User-Agent"] == config.STREAM_USER_AGENT
+async def test_configured_yt_dlp_path_must_exist(monkeypatch, public):
+    monkeypatch.setattr(stream_resolver.config, "YT_DLP_PATH", "/missing/yt-dlp")
+    with pytest.raises(StreamResolutionError, match="yt-dlp is missing"):
+        await resolve_stream("https://example.com/watch/123")
 
 
 # ---------- xiaozhukankan.com custom extractor ----------
@@ -238,70 +227,44 @@ class _FakeAsyncClient:
         return _fake_httpx_response(self._html, self._status)
 
 
-async def test_xiaozhukankan_extracts_m3u8_and_title(monkeypatch):
-    async def public_url(url):
-        return url
-
-    monkeypatch.setattr("stream_resolver.validate_public_url", public_url)
+async def test_xiaozhukankan_extracts_m3u8_and_title(monkeypatch, public):
     monkeypatch.setattr("stream_resolver.httpx.AsyncClient", _FakeAsyncClient)
 
     result = await resolve_stream("https://cn.xiaozhukankan.com/v/yizhanzaizhan.html")
-    assert result["mode"] == "direct"
-    assert result["url"] == "https://1080p.huyall.com/play/mepryPXb/index.m3u8"
-    assert result["source"] == "xiaozhukankan"
-    assert result["title"] == "一战再战"
+    stream = Input("https://1080p.huyall.com/play/mepryPXb/index.m3u8")
+    assert result == Video("一战再战", "xiaozhukankan", None, 0, (stream,))
 
 
-async def test_xiaozhukankan_www_domain_also_works(monkeypatch):
-    async def public_url(url):
-        return url
-
-    monkeypatch.setattr("stream_resolver.validate_public_url", public_url)
+async def test_xiaozhukankan_www_domain_also_works(monkeypatch, public):
     monkeypatch.setattr("stream_resolver.httpx.AsyncClient", _FakeAsyncClient)
 
     result = await resolve_stream("https://www.xiaozhukankan.com/v/test.html")
-    assert result["mode"] == "direct"
-    assert result["source"] == "xiaozhukankan"
+    assert result.source == "xiaozhukankan"
 
 
-async def test_xiaozhukankan_no_awp1_raises_error(monkeypatch):
-    async def public_url(url):
-        return url
-
-    monkeypatch.setattr("stream_resolver.validate_public_url", public_url)
-
+async def test_xiaozhukankan_no_awp1_raises_error(monkeypatch, public):
     class NoPlayerClient(_FakeAsyncClient):
         def __init__(self, **kwargs):
             super().__init__(_FAKE_PAGE_NO_PLAYER, **kwargs)
 
     monkeypatch.setattr("stream_resolver.httpx.AsyncClient", NoPlayerClient)
 
-    with pytest.raises(StreamResolutionError, match="Could not find video source"):
+    with pytest.raises(StreamResolutionError, match="The link gave no video"):
         await resolve_stream("https://cn.xiaozhukankan.com/v/missing.html")
 
 
-async def test_xiaozhukankan_http_error_raises(monkeypatch):
-    async def public_url(url):
-        return url
-
-    monkeypatch.setattr("stream_resolver.validate_public_url", public_url)
-
+async def test_xiaozhukankan_http_error_raises(monkeypatch, public):
     class ErrorClient(_FakeAsyncClient):
         def __init__(self, **kwargs):
             super().__init__(html="Not Found", status=404, **kwargs)
 
     monkeypatch.setattr("stream_resolver.httpx.AsyncClient", ErrorClient)
 
-    with pytest.raises(StreamResolutionError, match="Failed to fetch page"):
+    with pytest.raises(StreamResolutionError, match="xiaozhukankan.com didn't answer"):
         await resolve_stream("https://cn.xiaozhukankan.com/v/missing.html")
 
 
-async def test_xiaozhukankan_protocol_relative_url_is_normalised(monkeypatch):
-    async def public_url(url):
-        return url
-
-    monkeypatch.setattr("stream_resolver.validate_public_url", public_url)
-
+async def test_xiaozhukankan_protocol_relative_url_is_normalised(monkeypatch, public):
     class ProtoRelClient(_FakeAsyncClient):
         def __init__(self, **kwargs):
             super().__init__(_FAKE_PAGE_PROTO_REL, **kwargs)
@@ -309,4 +272,4 @@ async def test_xiaozhukankan_protocol_relative_url_is_normalised(monkeypatch):
     monkeypatch.setattr("stream_resolver.httpx.AsyncClient", ProtoRelClient)
 
     result = await resolve_stream("https://cn.xiaozhukankan.com/v/test.html")
-    assert result["url"] == "https://cdn.example.com/video.m3u8"
+    assert result.inputs == (Input("https://cdn.example.com/video.m3u8"),)

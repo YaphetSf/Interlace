@@ -17,7 +17,7 @@ Interlace 既是这个项目，也是跑这个项目的那台机器（主机名 
 |---|---|---|
 | `interlace.service` | 用户服务（开启了 linger） | 后端，uvicorn :8000 |
 | `aria2.service` | 用户服务 | 下载 |
-| `interlace-kodi-desktop.service` | 用户服务，挂在 `graphical-session.target` 上 | Kodi（Wayland，全屏在电视上），Web/JSON-RPC 在 :8080 |
+| `interlace-kodi-desktop.service` | 用户服务，挂在 `graphical-session.target` 上 | Kodi（Wayland，全屏在电视上），JSON-RPC 在 127.0.0.1:9090 |
 | GDM 自动登录 `ding` | `/etc/gdm3/custom.conf` | 开机后自动进 GNOME，Kodi 才会跟着启动 |
 | `interlace-local-rescue.service` | 系统服务 | 本机按 Ctrl+Alt+K 显示/隐藏 Kodi，断网时也能用 |
 | `interlace-tv-mode-guard.timer` | 系统服务 | 电视掉出 4K30 时自动拉回，见下文“电视固定 4K30” |
@@ -34,7 +34,7 @@ Kodi 获取的 `GET` / `HEAD /api/stream/relay/{token}` 不需要设备密钥，
 
 ## 片库数据、TMDB token 和 ffprobe
 
-- **数据**：`DATA_DIR` 默认 `~/.local/share/interlace`，里面是 `library.db`（TMDB 匹配、季、集、媒体探测是全家共用的；书签、字幕选择、上次和谁一起看按人存，人的 id 就是设备表里的钥匙名）和 `art/`（海报、背景图、logo、人物头像、剧照的缓存，可以随时清空，后端会重新拉）。
+- **数据**：`DATA_DIR` 默认 `~/.local/share/interlace`，里面是 `library.db`（TMDB 匹配、季、集、媒体探测是全家共用的；书签、字幕选择、上次和谁一起看按人存，人的 id 就是设备表里的钥匙名）和 `art/`（海报、背景图、logo、人物头像、剧照的缓存，可以随时清空，后端会重新拉）。`frames/` 是从视频里截的单张画面，留最近 200 张；`strips/` 是每个视频一张的预览图（60 格），电视和手机都没人在看时后台慢慢做，视频删了它跟着删。电视上正在看什么、谁在看也是 `library.db` 里的一行（`sitting`），后端或 Kodi 重启后接着记书签。
 - **看过和删除**：后端从不自己删文件，只有客户端调 `DELETE /api/catalog/title`（整部）或 `DELETE /api/catalog/file`（一个文件），或者取消一个还没下完的下载（`DELETE /api/downloads/{gid}`，连已经下到的一起删）才删。删掉片子后，每个看完过它的人在 `library.db` 的 `watched` 表里各留一条，海报等图片也留着。删了什么看 `journalctl --user -u interlace | grep Deleted`。
 - **人**：设备表里带 `person` 的钥匙各是一个人，去掉 `person` 或删掉钥匙，那个人就不再出现，记录还在。分人之前的共用记录在 2026-12-22 归到了 `ding`。
 - **TMDB**：`TMDB_TOKEN`（TMDB API Read Access Token）在 `~/Interlace/.env`；没有它片库照样返回解析出的名字，只是没有图。`TMDB_LANGUAGE` 默认 `en-US`。客户端从不直连 TMDB。后端在后台拉：启动时、有新文件时、以及每小时补一次没拉到的；正在播的季每天最多再问一次。
@@ -60,7 +60,7 @@ Kodi 获取的 `GET` / `HEAD /api/stream/relay/{token}` 不需要设备密钥，
   - 起因：2026-11-13 22:15:45，网卡上的 IPv6 地址被撤掉又加回的同一秒，avahi 报 `Host name conflict, retrying with Interlace-2`，主机名变成 `Interlace-2.local`。局域网里没有第二台叫 Interlace 的机器；Bourne 的 HomeKit 广播用的是自己的主机名。Samba 广播的 `INTERLACE._smb._tcp` 仍指向 `Interlace.local`，iPad 上的 Infuse 从那以后连不上（`failed to open input stream`），服务本身都正常，直到 2026-11-16 重启 avahi。
   - 这块网卡的 IPv6 地址每周都会被撤掉再加回，临时地址每天轮换；avahi 现在不跟踪它们。
   - 再出现时：`journalctl -u avahi-daemon | grep "Host name"` 看当前名字，`sudo systemctl restart avahi-daemon` 恢复。
-- **Kodi 本体**：Ubuntu 的 `kodi` 包（21.3），跟系统一起更新。JSON-RPC 不接受 `Player.Open {"item":{"file":…}}`，所以后端的 `kodi_client.play_file` 改用 playlist 按 position 播放。
+- **Kodi 本体**：Ubuntu 的 `kodi` 包（21.3），跟系统一起更新。后端用一条到 127.0.0.1:9090 的连接发命令，也从它听 Kodi 播报的事件。这个端口由 Kodi 的设置打开：Settings > Services > Control > Allow remote control from applications on this system（`services.esenabled`）；对其它机器开放的那一项（`services.esallinterfaces`）保持关。后端不用 Kodi 的 Web 服务器。
 
 ## 电视没画面时的排查顺序
 

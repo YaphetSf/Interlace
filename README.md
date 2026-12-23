@@ -22,7 +22,7 @@ Apple Watch requests go through the iPhone. The native apps use the
 ```bash
 # 1. Configure
 cp .env.example .env
-# edit .env: set ARIA2_TOKEN, KODI_USER/KODI_PASS, DOWNLOAD_DIR
+# edit .env: set ARIA2_TOKEN, DOWNLOAD_DIR
 
 # 2. Backend
 cd backend
@@ -47,7 +47,7 @@ Incandenza (iPhone / Apple Watch via iPhone)
   Interlace  (FastAPI, :8000)  — REST API
         ├──► aria2 JSON-RPC   (127.0.0.1:6800)   add / list / control downloads
         ├──► library scan                         list playable videos
-        └──► Kodi JSON-RPC    (127.0.0.1:8080)   Player.Open + playback control
+        └──► Kodi JSON-RPC    (127.0.0.1:9090)   plays, and tells what it does
 ```
 
 Kodi runs in the GNOME desktop as the on-TV renderer. Interlace talks to it only
@@ -58,13 +58,11 @@ Kodi, or the filesystem.
 
 - Add downloads by magnet/URL or `.torrent` upload; pause, resume, remove
 - A catalog of films and seasons with TMDB's artwork; films and subtitles sent from the phone; deleting
-- Playback: seek, play/pause, stop, volume, mute
+- Playback: pause, jump, stop, stop after this episode, volume, mute
+- The phones hear of what the TV does as it does it, whoever did it
+- Single pictures and a strip of 60 out of every video, HDR shown as SDR
 - Online playback from direct MP4/WebM/HLS/DASH URLs and yt-dlp-supported sites
 - 720p/1080p website playback via an ffmpeg copy-mux relay (no video re-encoding)
-
-High-quality relay playback is progressive: play/pause/stop work, but duration
-and seeking depend on Kodi's handling of the live Matroska stream. Use
-`compatible` quality when reliable seeking is more important than resolution.
 - Audio-track and video-stream selection
 - Subtitle selection (including off), subtitle upload, audio/subtitle delay
 - `npm run doctor` — built-in diagnostics for env, systemd services, disk,
@@ -84,17 +82,20 @@ and seeking depend on Kodi's handling of the live Matroska stream. Use
 backend/
   app.py              FastAPI app + REST API
   auth.py             who a device key is, from Incandenza's registry
-  events.py           what changed, for those who listen
+  events.py           what changed, for the phones that listen
   aria2_client.py     aria2 JSON-RPC client
-  kodi_client.py      Kodi JSON-RPC client
+  kodi_client.py      the line to Kodi: calls, and what it announces
   config.py           env-backed configuration
   downloads.py        what is on its way, and how much of it has arrived
   library.py          catalog scanning and metadata cache
   subtitles.py        subtitle files from a phone: their encoding, name and place
   bookmarks.py        where each person is in what, and who they watch it with
-  tv_progress.py      bookmarks of whoever is watching the TV
-  stream_resolver.py  what a web page's video is, by yt-dlp
+  tv.py               what is on the TV, who is watching it, and their bookmarks
+  playlist.py         what the TV plays after a file
+  tv_subtitles.py     the subtitles the TV offers for a file
+  stream_resolver.py  what a web address plays, by yt-dlp
   stream_relay.py     ffmpeg joining a web video's picture and sound for Kodi
+  frames.py           single pictures and strips out of the videos
   store.py            library.db: schema and connection
   media.py            what ffprobe says about a file
   tmdb.py             TMDB metadata and art client
@@ -143,20 +144,14 @@ curl -H "Authorization: Bearer $INCANDENZA_KEY" http://<lan-ip>:8000/api/catalog
 | `INCANDENZA_DEVICES` | device registry path; defaults to `~/.config/incandenza/devices.toml` |
 | `ARIA2_RPC_URL` | aria2 JSON-RPC endpoint |
 | `ARIA2_TOKEN` | aria2 `rpc-secret` token |
-| `KODI_RPC_URL` | Kodi JSON-RPC endpoint |
-| `KODI_USER` | Kodi web server username |
-| `KODI_PASS` | Kodi web server password |
 | `DOWNLOAD_DIR` | directory aria2 saves to / library scans |
-| `DATA_DIR` | catalog database (`library.db`) and art cache; defaults to `~/.local/share/interlace` |
+| `DATA_DIR` | database (`library.db`), art cache, frames and strips; defaults to `~/.local/share/interlace` |
 | `TMDB_TOKEN` | TMDB API Read Access Token; empty serves parsed titles without art |
 | `TMDB_LANGUAGE` | TMDB metadata language (default `en-US`) |
 | `YT_DLP_PATH` | optional yt-dlp executable override; defaults to the installed Python module |
-| `STREAM_RESOLVE_TIMEOUT` | website URL resolution timeout in seconds |
-| `STREAM_USER_AGENT` | browser User-Agent used when resolving website videos |
 | `STREAM_COOKIES_FILE` | optional Netscape cookies file for authenticated sites |
 | `STREAM_IMPERSONATE` | the browser yt-dlp passes for (default `chrome`) |
 | `STREAM_RELAY_BASE_URL` | loopback URL Kodi uses to reach Interlace's local stream relay (default `http://127.0.0.1:8000`) |
-| `STREAM_RELAY_TTL` | seconds an unused relay URL remains valid |
 | `STREAM_RELAY_INITIAL_BUFFER` | seconds of initial high-quality stream buffer |
 | `STREAM_RELAY_READ_RATE` | relay input speed multiplier; values above 1 let the buffer recover after network stalls |
 | `CONSOLE_PORT` | the port `doctor` probes (the systemd unit binds `0.0.0.0:8000` itself) |
@@ -212,6 +207,9 @@ downloads, and the catalog takes a file that has one for one still arriving.
 Kodi runs inside the GNOME session as the user service `interlace-kodi-desktop.service`
 (Wayland, fullscreen on the TV), started after GDM auto-login. It inherits the session's
 PipeWire, so it needs no audio environment of its own. Machine setup: [SERVER.md](SERVER.md).
+
+Interlace reaches it on 127.0.0.1:9090, which Kodi opens with Settings > Services > Control > Allow remote control from
+applications on this system (`services.esenabled`). It does not use Kodi's web server.
 
 Ctrl+Alt+K on the box's own keyboard shows or hides Kodi, even offline:
 `scripts/local-rescue-hotkey.py`, installed by `systemd/interlace-local-rescue.service`.
@@ -349,7 +347,7 @@ catalog waits for neither.
             "duration": 1318.4,
             "video": {"codec": "hevc", "width": 1920, "height": 1080, "bitDepth": 10, "hdr": null},
             "audio": [{"codec": "aac", "channels": 2, "language": "eng", "title": null, "atmos": false, "default": true}],
-            "subtitles": [{"codec": "subrip", "language": "eng", "title": "English", "forced": false}]
+            "subtitles": [{"index": 2, "codec": "subrip", "language": "eng", "title": "English", "forced": false}]
           },
           "subtitles": [
             {
@@ -385,7 +383,7 @@ finished before their files went.
 | `matched` | `auto` when the server picked the TMDB entry, `manual` when a client set it with `POST /api/catalog/match`, null without a match |
 | `cast` | TMDB's billing order, at most twelve; `profile` is whether `/api/art` has the person's photo |
 | `episodeOverview`, `airDate`, `still` | the episode's TMDB overview, air date (`YYYY-MM-DD`) and whether `/api/art` has its still; null / false for files that are not a matched episode |
-| `media` | what `ffprobe` reads from the file, cached by path, size and mtime; null until the file has been probed or when probing fails. `hdr` is `dolbyVision`, `hdr10plus`, `hdr10`, `hlg` or null, the best the file carries; `language` is the stream's ISO 639-2 tag or null; `atmos` marks a Dolby Atmos (TrueHD or E-AC-3 JOC) track |
+| `media` | what `ffprobe` reads from the file, cached by path, size and mtime; null until the file has been probed or when probing fails. `hdr` is `dolbyVision`, `hdr10plus`, `hdr10`, `hlg` or null, the best the file carries; `language` is the stream's ISO 639-2 tag or null; `atmos` marks a Dolby Atmos (TrueHD or E-AC-3 JOC) track; a subtitle's `index` is that of its stream in the file |
 | `added` | the mtime of its newest video, Unix seconds |
 | `people` | how far everyone is, in registry order: `state` is `want` until they play it, `watching` until they finish it, then `watched`, and null when it is not theirs; `since` is when they put it there or last played it, Unix seconds; `next` is the file to go on with: the one they played last, else the next unfinished one, and the first once all are finished; null while that file is still arriving. A title's `extra` files do not count |
 | `company` | the ids of everyone who was watching the last time the caller watched it, on the TV and on a device; the caller alone before that |
@@ -496,16 +494,75 @@ The subtitle a person picked for a file, with the same `path` rules as progress.
   videos and `.srt .ass .ssa .vtt` subtitles under `DOWNLOAD_DIR`: 403 outside it or
   for any other extension, 404 when missing. The device key goes in the
   `Authorization` header as on every other route.
+- `GET /api/frame?path=<absolute>&at=<seconds>` — the picture at that moment, `image/jpeg` 1280 px wide; 404 where there
+  is none
+- `GET /api/strip?path=<absolute>` — 60 pictures of 320 x 180 spread evenly over a video, ten across and six down, each
+  from the middle of its 60th: `image/jpeg`, 404 until it has been made
+
+The strips are made in the background, one after the other, and only while nothing is on the TV and no phone reads a
+video. They stay in `DATA_DIR/strips` as long as their video is there, the latest 200 single pictures in
+`DATA_DIR/frames`.
+
+### Live
+
+- `GET /api/events` — server-sent events: `player` with the body of `GET /api/player`, `downloads` with that of
+  `GET /api/downloads`, `catalog` with `{"revision": n}`. One of each comes at once and another whenever that part has
+  changed; a comment every 15 s shows that the connection still stands
+
+A phone counts a film's seconds itself. A `player` event comes when something starts, stops, jumps, pauses or is set
+otherwise, not because time passes.
 
 ### Playback
 
 - `POST /api/play` — `{"path", "people", "position"}`; plays a library video on the TV. `people` are who is watching,
   those who last watched the title on the TV with the caller when none are named; `position` is where to start, where
-  they are in it when left out. The server moves their bookmarks through the episodes Kodi goes on to, until
-  something else plays
-- `POST /api/stream` — resolve and play a public HTTP(S) media or website URL
+  they are in it when left out
+- `POST /api/stream` — `{"url", "quality"}`; plays a link: a media file, or a page in which yt-dlp finds a video.
+  `quality` is `1080p` (when left out), `720p` or `compatible`. Answers `{"ok", "title", "source", "quality"}`
 
-720p/1080p website streams need `ffmpeg`.
+Both answer once it plays, after 28 s at most, and only from then on do `GET /api/player` and the events name it. A
+later start or a stop calls off the one under way, which answers 409.
+
+A library video is followed by the later ones of its title in the catalog's order, up to the first that is still
+arriving; `extra` files neither follow nor are followed. Whoever is watching stays with it: their bookmarks move on
+through these files, also when one is picked at the TV and when Kodi or this service starts anew, until something else
+plays or nothing has for 30 s. So does the subtitle one of them chose or sent.
+
+- `GET /api/player` — what is on
+
+| Field | Rule |
+|---|---|
+| `active` | whether something is on. If not there are only `away`, `volume`, `muted` and an empty `people` |
+| `away` | Kodi does not answer; `volume` and `muted` are null then |
+| `file`, `source` | the path or address, and `file` or `web` |
+| `title`, `quality` | a web video's own title, a file's name; a web video's height as `1080p`, null when it is not known |
+| `time`, `totaltime` | in seconds, to the millisecond; `totaltime` is 0 when there is no end. After a jump `time` is at once where it goes |
+| `speed` | 0 while it is paused |
+| `people` | whose bookmarks move with it |
+| `last` | whether the TV stops after this file |
+| `next` | the file that follows by itself, `{"path", "title", "season", "episode", "episodeTitle"}`, or null |
+| `audiostreams`, `videostreams` | as Kodi has them, `currentaudiostream` and `currentvideostream` too |
+| `subtitles` | those Kodi has, then the files in the catalog it has not loaded, `[{"index", "language", "name"}]`; `subtitleenabled` tells whether `currentsubtitle` is shown |
+
+- `POST /api/player/paused` — `{"paused"}`
+- `POST /api/player/stop` — takes off what is on, and calls off what is on its way
+- `POST /api/player/last` — `{"last"}`; whether the TV stops after this file
+- `POST /api/player/people` — `{"people"}`; who is watching from now on, also of a library video that was picked at the TV
+- `POST /api/player/seek` — `{"percentage"}`; `POST /api/player/skip` — `{"seconds"}`, back when negative
+- `POST /api/player/audio` / `POST /api/player/video` — `{"index"}`
+- `POST /api/player/subtitle` — `{"value"}`, an `index` or `off`, `on`, `next`, `previous`; kept for everyone watching
+- `POST /api/player/volume` — `{"level"}`; `POST /api/player/mute` — `{"muted"}`
+- `POST /api/player/subtitle-delay` / `POST /api/player/audio-delay` — `{"direction", "steps"}`; `minus` or `plus`, 25 ms
+  a step, one when left out
+- `POST /api/player/playpause` — pauses or goes on, until both phones have the app that does without it
+
+These answer 409 when what is on does not allow it, 502 when Kodi refuses and 503 while Kodi is not running.
+
+#### Web videos
+
+Most sites have 720p and 1080p as two streams, picture and sound. `ffmpeg` (`sudo apt install ffmpeg`) joins them for
+Kodi as they are, without encoding anything. What it joins cannot be sought in, so a jump runs another `ffmpeg` from
+the keyframe before the second asked for, and `time` then says which that is.
 
 #### Bilibili login cookies
 
@@ -541,14 +598,6 @@ and 4K may still require a premium account.
 
 The `backend/.secrets/` directory is ignored by Git. Cookies are equivalent to
 login credentials: never commit, publish, or share this file.
-
-- `GET /api/player` — current playback state (position, streams, volume), and in `people` whose bookmarks move with it
-- `POST /api/player/people` — `{"people"}`; who is watching from now on. 409 when nothing the server started is playing
-- `POST /api/player/playpause` / `POST /api/player/stop`
-- `POST /api/player/seek` — seek to percentage
-- `POST /api/player/audio` / `POST /api/player/video` / `POST /api/player/subtitle` — stream selection
-- `POST /api/player/volume` / `POST /api/player/mute`
-- `POST /api/player/subtitle-delay` / `POST /api/player/audio-delay`
 
 ## Audio / HDMI troubleshooting
 
@@ -605,6 +654,7 @@ RPC checks can all pass while the TV shows nothing. Restart Kodi with
 
 - **Subtitle/audio delay** — Kodi's JSON-RPC only exposes relative `+/-` step
   actions; absolute values can't be read or set.
+- **Broadcasts** — a web video without an end can be stopped, not paused or jumped in.
 - **`python-dotenv` vs `import dotenv`** — the pip package is `python-dotenv`;
   the Python import is `dotenv`.
 

@@ -1,0 +1,8 @@
+{
+  "active":true,"away":false,"playerid":1,"title":"A video","file":"http://127.0.0.1:8000/api/stream/relay/abc",
+  "source":"web","quality":"1080p",
+  "percentage":0,"time":0,"totaltime":0,"speed":0,
+  "audiostreams":[],"currentaudiostream":{},"videostreams":[],"currentvideostream":{},
+  "subtitles":[],"currentsubtitle":{},"subtitleenabled":false,"volume":65,"muted":false,
+  "last":false,"next":null,"people":[]
+}

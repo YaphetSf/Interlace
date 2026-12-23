@@ -116,6 +116,25 @@ def save_progress(
             )
 
 
+def keep_sitting(people: Sequence[str], title: str, file: str, sitting: str, last: bool) -> None:
+    """Notes what is being watched on the TV, for a restart in the middle of it."""
+    with database() as db:
+        db.execute(
+            "INSERT OR REPLACE INTO sitting (id, people, title_id, file, sitting, last) VALUES (1, ?, ?, ?, ?, ?)",
+            (json.dumps(list(people)), title, file, sitting, last),
+        )
+
+
+def kept_sitting() -> sqlite3.Row | None:
+    with database() as db:
+        return db.execute("SELECT * FROM sitting").fetchone()
+
+
+def drop_sitting() -> None:
+    with database() as db:
+        db.execute("DELETE FROM sitting")
+
+
 def company(person: str, title: str, screen: Screen, records: Records | None = None) -> list[str]:
     """Who watched a title on this kind of screen when this person last did, themself alone before that."""
     people = auth.registry.people()

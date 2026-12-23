@@ -66,8 +66,15 @@ public protocol FileUploadTransport: Transport {
     ) async throws -> InterlaceResponse
 }
 
+public protocol EventTransport: Transport {
+    /// The bytes of an answer that has no end, as they arrive.
+    func stream(_ request: InterlaceRequest) async throws -> URLSession.AsyncBytes
+}
+
 public enum InterlaceError: LocalizedError, Equatable, Sendable {
     case notConfigured
+    /// The connection the events came over has ended.
+    case disconnected
     case unauthorized
     /// `detail` is the server's own sentence, or empty when it sent none.
     case http(status: Int, detail: String)
@@ -78,6 +85,7 @@ public enum InterlaceError: LocalizedError, Equatable, Sendable {
     public var errorDescription: String? {
         switch self {
         case .notConfigured: "No Interlace server configured"
+        case .disconnected: "Not connected"
         case .unauthorized: "Not accepted"
         case .http(let status, let detail) where detail.isEmpty:
             switch status {

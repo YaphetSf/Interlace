@@ -58,6 +58,11 @@ _SCHEMA = (
     """CREATE TABLE IF NOT EXISTS company (
         person TEXT, title_id TEXT, screen TEXT, people TEXT NOT NULL, PRIMARY KEY (person, title_id, screen)
     )""",
+    # Who is watching what on the TV now, for a restart in the middle of it.
+    """CREATE TABLE IF NOT EXISTS sitting (
+        id INTEGER PRIMARY KEY CHECK (id = 1), people TEXT NOT NULL, title_id TEXT NOT NULL, file TEXT NOT NULL,
+        sitting TEXT NOT NULL, last INTEGER NOT NULL
+    )""",
 )
 
 

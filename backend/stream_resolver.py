@@ -1,16 +1,24 @@
+"""What a web address plays: the video's name, and what Kodi or ffmpeg has to ask the site for."""
+
 import asyncio
 import ipaddress
 import json
+import logging
 import re
+import secrets
 import shutil
 import socket
 import sys
+from dataclasses import dataclass, field
+from http.cookies import SimpleCookie
 from pathlib import Path
 from urllib.parse import quote, urlparse
 
 import httpx
 
 import config
+
+logger = logging.getLogger("interlace.stream")
 
 DIRECT_STREAM_EXTENSIONS = {
     ".aac",
@@ -30,9 +38,36 @@ DIRECT_STREAM_EXTENSIONS = {
     ".webm",
 }
 
+FORMATS = {
+    "compatible": "best[acodec!=none][vcodec!=none]/best",
+    "720p": "bestvideo[height<=720][vcodec^=avc1]+bestaudio[ext=m4a]/best[height<=720]",
+    "1080p": "bestvideo[height<=1080][vcodec^=avc1]+bestaudio[ext=m4a]/best[height<=1080]",
+}
+
 
 class StreamResolutionError(RuntimeError):
-    pass
+    """The link plays nothing, in a sentence for a person."""
+
+
+@dataclass(frozen=True)
+class Input:
+    """An address with the headers it is asked for with."""
+
+    url: str
+    headers: dict[str, str] = field(default_factory=dict)
+
+
+@dataclass(frozen=True)
+class Video:
+    title: str
+    # The site it comes from.
+    source: str
+    # None when the link does not say.
+    quality: str | None
+    # In seconds, 0 when it is not known.
+    duration: float
+    # One that Kodi plays as it is, or the picture and the sound apart.
+    inputs: tuple[Input, ...]
 
 
 def _is_public_ip(value: str) -> bool:
@@ -46,25 +81,25 @@ async def validate_public_url(url: str) -> str:
         value = f"https://{value}"
     parsed = urlparse(value)
     if parsed.scheme not in {"http", "https"} or not parsed.hostname:
-        raise StreamResolutionError("Only public HTTP and HTTPS URLs are supported")
+        raise StreamResolutionError("Only links to web pages and videos play")
     if parsed.username or parsed.password:
-        raise StreamResolutionError("URLs containing credentials are not supported")
+        raise StreamResolutionError("A link with a password in it doesn't play")
 
     hostname = parsed.hostname.rstrip(".").lower()
     if hostname == "localhost" or hostname.endswith(".local"):
-        raise StreamResolutionError("Local and private network URLs are not allowed")
+        raise StreamResolutionError("A link into a private network doesn't play")
 
     try:
         if not _is_public_ip(hostname):
-            raise StreamResolutionError("Local and private network URLs are not allowed")
+            raise StreamResolutionError("A link into a private network doesn't play")
     except ValueError:
         loop = asyncio.get_running_loop()
         try:
             addresses = await loop.getaddrinfo(hostname, parsed.port, type=socket.SOCK_STREAM)
         except socket.gaierror as exc:
-            raise StreamResolutionError(f"Could not resolve host: {hostname}") from exc
+            raise StreamResolutionError(f"{hostname} can't be found") from exc
         if not addresses or any(not _is_public_ip(item[4][0]) for item in addresses):
-            raise StreamResolutionError("Local and private network URLs are not allowed")
+            raise StreamResolutionError("A link into a private network doesn't play") from None
 
     return parsed.geturl()
 
@@ -73,16 +108,16 @@ def is_direct_stream_url(url: str) -> bool:
     return Path(urlparse(url).path).suffix.lower() in DIRECT_STREAM_EXTENSIONS
 
 
-def _kodi_url_with_headers(url: str, headers: dict[str, str]) -> str:
-    allowed = {
-        key: value
-        for key, value in headers.items()
-        if key.lower() in {"authorization", "cookie", "origin", "referer", "user-agent"}
-    }
-    if not allowed:
-        return url
-    encoded = "&".join(f"{quote(key)}={quote(str(value))}" for key, value in allowed.items())
-    return f"{url}|{encoded}"
+def kodi_address(source: Input) -> str:
+    """The address as Kodi takes it, with the headers behind it. It is another one each time: one it has played before
+    Kodi takes from its database, which drops what follows a ? or adds a slash."""
+    # An option that Kodi keeps to itself, and only looks at for "false".
+    options = source.headers | {"verifypeer": secrets.token_urlsafe(6)}
+    return f"{source.url}|" + "&".join(f"{quote(key)}={quote(value)}" for key, value in options.items())
+
+
+def _host(url: str) -> str:
+    return urlparse(url).hostname.removeprefix("www.")
 
 
 XIAOZHUKANKAN_DOMAINS = {
@@ -95,7 +130,7 @@ _AWP1_SRC_RE = re.compile(r'<div\s+id="awp1"[^>]*data-src="([^"]+)"')
 _TITLE_RE = re.compile(r"<title>([^<]+)</title>")
 
 
-async def _extract_xiaozhukankan(url: str) -> dict:
+async def _extract_xiaozhukankan(url: str) -> Video:
     """Fetch a xiaozhukankan.com page and extract the embedded stream URL."""
     try:
         async with httpx.AsyncClient(
@@ -106,7 +141,9 @@ async def _extract_xiaozhukankan(url: str) -> dict:
             response = await client.get(
                 url,
                 headers={
-                    "User-Agent": config.STREAM_USER_AGENT,
+                    "User-Agent": (
+                        "Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 Chrome/141.0.0.0 Safari/537.36"
+                    ),
                     "Accept": (
                         "text/html,application/xhtml+xml,application/xml;"
                         "q=0.9,*/*;q=0.8"
@@ -119,24 +156,17 @@ async def _extract_xiaozhukankan(url: str) -> dict:
             response.raise_for_status()
             html = response.text
     except httpx.HTTPError as exc:
-        raise StreamResolutionError(
-            f"Failed to fetch page from {urlparse(url).hostname}: {exc}"
-        ) from exc
+        logger.warning("%s: %r", url, exc)
+        raise StreamResolutionError("xiaozhukankan.com didn't answer") from exc
 
     match = _AWP1_SRC_RE.search(html)
     if not match:
-        raise StreamResolutionError(
-            "Could not find video source on this xiaozhukankan.com page"
-        )
-
-    stream_url = match.group(1).strip()
-    if not stream_url:
-        raise StreamResolutionError("Empty video source URL on xiaozhukankan.com page")
+        raise StreamResolutionError("The link gave no video")
 
     # Normalise protocol-relative URLs (//host/path) to https
+    stream_url = match.group(1).strip()
     if stream_url.startswith("//"):
         stream_url = f"https:{stream_url}"
-
     validated_url = await validate_public_url(stream_url)
 
     title_match = _TITLE_RE.search(html)
@@ -154,13 +184,7 @@ async def _extract_xiaozhukankan(url: str) -> dict:
             title = title[1:end]
         title = title.strip()
 
-    return {
-        "mode": "direct",
-        "url": validated_url,
-        "title": title,
-        "source": "xiaozhukankan",
-        "quality": "source",
-    }
+    return Video(title or _host(url), "xiaozhukankan", None, 0, (Input(validated_url),))
 
 
 YFSP_DOMAINS = {
@@ -171,114 +195,87 @@ YFSP_DOMAINS = {
 }
 
 
-async def resolve_stream(url: str, quality: str = "1080p") -> dict:
+async def resolve_stream(url: str, quality: str = "1080p") -> Video:
     source_url = await validate_public_url(url)
     if is_direct_stream_url(source_url):
-        return {"mode": "direct", "url": source_url, "title": "", "source": "direct", "quality": "source"}
+        return Video(_host(source_url), "direct", None, 0, (Input(source_url),))
 
     if urlparse(source_url).hostname in XIAOZHUKANKAN_DOMAINS:
         return await _extract_xiaozhukankan(source_url)
 
     if urlparse(source_url).hostname in YFSP_DOMAINS:
-        raise StreamResolutionError(
-            "yfsp.tv / iyf.tv loads videos via authenticated API calls and "
-            "is not directly supported. Try using cn.xiaozhukankan.com instead "
-            "for the same content, or open the yfsp.tv page in your browser, "
-            "play the video, and copy the m3u8 URL from DevTools → Network tab."
-        )
+        # It loads its videos through API calls that need a session.
+        raise StreamResolutionError("yfsp.tv and iyf.tv don't play here, cn.xiaozhukankan.com has the same")
 
+    if quality not in FORMATS:
+        raise StreamResolutionError("There is no such quality")
+    info = await _ask_yt_dlp(source_url, FORMATS[quality])
+
+    # The picture and the sound apart, each with headers and cookies of its own.
+    formats = info.get("requested_formats") or [info]
+    try:
+        inputs = [Input(await validate_public_url(item["url"]), _headers(item)) for item in formats]
+    except (KeyError, TypeError, AttributeError) as exc:
+        raise StreamResolutionError("The link gave no video") from exc
+    height = formats[0].get("height")
+    return Video(
+        title=str(info.get("title") or _host(source_url)),
+        source=str(info.get("extractor_key") or info.get("extractor") or "yt-dlp"),
+        quality=f"{height}p" if height else None,
+        duration=float(info.get("duration") or 0),
+        inputs=tuple(inputs),
+    )
+
+
+def _headers(item: dict) -> dict[str, str]:
+    """What yt-dlp itself would ask for this one with; it keeps the cookies apart, as they were set."""
+    headers = {key: str(value) for key, value in (item.get("http_headers") or {}).items()}
+    if cookies := SimpleCookie(item.get("cookies")):
+        headers["Cookie"] = "; ".join(f"{cookie.key}={cookie.value}" for cookie in cookies.values())
+    return headers
+
+
+async def _ask_yt_dlp(url: str, format_selector: str) -> dict:
+    command = [sys.executable, "-m", "yt_dlp"]
     if config.YT_DLP_PATH:
-        executable = shutil.which(config.YT_DLP_PATH)
-        if executable is None:
-            raise StreamResolutionError(
-                f"yt-dlp was not found at the configured path ({config.YT_DLP_PATH})"
-            )
+        if (executable := shutil.which(config.YT_DLP_PATH)) is None:
+            logger.error("There is no yt-dlp at %s", config.YT_DLP_PATH)
+            raise StreamResolutionError("yt-dlp is missing on the server")
         command = [executable]
-    else:
-        command = [sys.executable, "-m", "yt_dlp"]
-
-    format_selector = {
-        "compatible": "best[acodec!=none][vcodec!=none]/best",
-        "720p": "bestvideo[height<=720][vcodec^=avc1]+bestaudio[ext=m4a]/best[height<=720]",
-        "1080p": "bestvideo[height<=1080][vcodec^=avc1]+bestaudio[ext=m4a]/best[height<=1080]",
-    }.get(quality)
-    if format_selector is None:
-        raise StreamResolutionError("Unsupported stream quality")
-
+    command += [
+        "--dump-single-json",
+        "--no-playlist",
+        "--no-warnings",
+        # YouTube hands its formats to whoever runs its scripts.
+        "--js-runtimes",
+        "node",
+        "--format",
+        format_selector,
+        "--referer",
+        f"{urlparse(url).scheme}://{urlparse(url).netloc}/",
+    ]
+    if config.STREAM_COOKIES_FILE:
+        command += ["--cookies", config.STREAM_COOKIES_FILE]
+    if config.STREAM_IMPERSONATE:
+        command += ["--impersonate", config.STREAM_IMPERSONATE]
+        # Also enable impersonation for the generic extractor (e.g. sites behind Cloudflare)
+        command += ["--extractor-args", "generic:impersonate"]
+    process = await asyncio.create_subprocess_exec(
+        *command, "--", url, stdout=asyncio.subprocess.PIPE, stderr=asyncio.subprocess.PIPE
+    )
     try:
-        source_origin = f"{urlparse(source_url).scheme}://{urlparse(source_url).netloc}/"
-        extra_args = [
-            "--user-agent",
-            config.STREAM_USER_AGENT,
-            "--referer",
-            source_origin,
-        ]
-        if config.STREAM_COOKIES_FILE:
-            extra_args.extend(["--cookies", config.STREAM_COOKIES_FILE])
-        if config.STREAM_IMPERSONATE:
-            extra_args.extend(["--impersonate", config.STREAM_IMPERSONATE])
-            # Also enable impersonation for the generic extractor (e.g. sites behind Cloudflare)
-            extra_args.extend(["--extractor-args", "generic:impersonate"])
-        process = await asyncio.create_subprocess_exec(
-            *command,
-            "--dump-single-json",
-            "--no-playlist",
-            "--no-warnings",
-            "--format",
-            format_selector,
-            *extra_args,
-            "--",
-            source_url,
-            stdout=asyncio.subprocess.PIPE,
-            stderr=asyncio.subprocess.PIPE,
-        )
-        stdout, stderr = await asyncio.wait_for(
-            process.communicate(), timeout=config.STREAM_RESOLVE_TIMEOUT
-        )
-    except TimeoutError as exc:
-        process.kill()
-        await process.wait()
-        raise StreamResolutionError("Stream URL resolution timed out") from exc
-
+        async with asyncio.timeout(config.STREAM_RESOLVE_TIMEOUT):
+            stdout, stderr = await process.communicate()
+    except TimeoutError:
+        raise StreamResolutionError("The site took too long to answer") from None
+    finally:
+        if process.returncode is None:
+            process.kill()
+            await process.communicate()
     if process.returncode != 0:
-        detail = stderr.decode(errors="replace").strip().splitlines()
-        message = detail[-1] if detail else "yt-dlp could not resolve this URL"
-        raise StreamResolutionError(message)
-
-    try:
-        info = json.loads(stdout)
-    except (json.JSONDecodeError, KeyError, TypeError) as exc:
-        raise StreamResolutionError("yt-dlp returned an invalid media URL") from exc
-
-    headers = dict(info.get("http_headers") or {})
-    headers.setdefault("User-Agent", config.STREAM_USER_AGENT)
-    requested_formats = info.get("requested_formats") or []
-    if len(requested_formats) >= 2:
-        video = next((item for item in requested_formats if item.get("vcodec") != "none"), None)
-        audio = next((item for item in requested_formats if item.get("acodec") != "none"), None)
-        if video and audio:
-            video_url = await validate_public_url(video["url"])
-            audio_url = await validate_public_url(audio["url"])
-            height = video.get("height")
-            return {
-                "mode": "relay",
-                "video_url": video_url,
-                "audio_url": audio_url,
-                "headers": headers,
-                "duration": float(info.get("duration") or 0),
-                "title": str(info.get("title") or ""),
-                "source": str(info.get("extractor_key") or info.get("extractor") or "yt-dlp"),
-                "quality": f"{height}p" if height else quality,
-            }
-
-    try:
-        media_url = await validate_public_url(info["url"])
-    except (KeyError, TypeError) as exc:
-        raise StreamResolutionError("yt-dlp returned an invalid media URL") from exc
-    return {
-        "mode": "direct",
-        "url": _kodi_url_with_headers(media_url, headers),
-        "title": str(info.get("title") or ""),
-        "source": str(info.get("extractor_key") or info.get("extractor") or "yt-dlp"),
-        "quality": f"{info.get('height')}p" if info.get("height") else quality,
-    }
+        logger.warning("yt-dlp: %s", stderr.decode(errors="replace").strip())
+        raise StreamResolutionError("The link gave no video")
+    info = json.loads(stdout)
+    if not isinstance(info, dict):
+        raise StreamResolutionError("The link gave no video")
+    return info
