@@ -82,6 +82,9 @@ public enum InterlaceError: LocalizedError, Equatable, Sendable {
     case invalidRequest
     case fileUploadUnsupported
 
+    /// What a start on the TV answers when a later one or a stop came before it was done.
+    public static let calledOff = http(status: 409, detail: "Called off")
+
     public var errorDescription: String? {
         switch self {
         case .notConfigured: "No Interlace server configured"
