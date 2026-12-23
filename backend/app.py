@@ -970,9 +970,15 @@ async def stream_relay_head(token: str):
 
 
 @api.get("/api/events", response_class=EventSourceResponse)
-async def follow() -> AsyncIterator[ServerSentEvent]:
+async def follow(request: Request) -> AsyncIterator[ServerSentEvent]:
     """The player, the downloads and the catalog's revision: each at once, and again whenever it changes."""
     async for name in events.listen():
+        try:
+            require_device(request)
+        except HTTPException as refusal:
+            # The key is gone, or no longer granted the TV. A registry that cannot be read says neither.
+            if refusal.status_code != 503:
+                return
         if name == "player":
             data = tv.state()
         elif name == "catalog":

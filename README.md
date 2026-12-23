@@ -124,8 +124,8 @@ The verifier reads `~/.config/incandenza/devices.toml` at startup and reloads it
 when its mtime changes. Set `INCANDENZA_DEVICES` to use another path. The registry
 stores each device's name, SHA-256 key hash, admin flag, the `services` it was
 granted and the `person` it belongs to; Incandenza's hub owns its add, grant and
-revoke commands. Removing a device refuses its next request. A missing or invalid
-registry refuses all device keys.
+revoke commands. Removing a device refuses its next request and ends its event
+stream. While the registry is missing or invalid every request receives 503.
 
 Kodi fetches `GET` / `HEAD /api/stream/relay/{token}` without a device key; those
 routes accept only loopback peers and return HTTP 403 otherwise. Keep

@@ -3,7 +3,7 @@ from fastapi import Depends, FastAPI
 from fastapi.testclient import TestClient
 
 from app import api, app
-from auth import Device, DeviceRegistry, require_device
+from auth import Device, DeviceRegistry, Unreadable, require_device
 from stream_relay import relays
 
 from .conftest import DEVICE_KEY, write_registry
@@ -108,10 +108,10 @@ def test_a_known_key_without_the_media_service_is_refused_with_403(client, devic
 
 
 @pytest.mark.parametrize("services", ['"media"', '["media", "media"]', '["Media"]', "[1]"])
-def test_a_malformed_service_list_refuses_every_key(client, device_registry, services):
+def test_a_malformed_service_list_lets_nobody_in(client, device_registry, services):
     device_registry.path.write_text(device_registry.path.read_text().replace('services = ["media"]', f"services = {services}"))
 
-    assert client.get("/api/status").status_code == 401
+    assert client.get("/api/status").status_code == 503
 
 
 def test_registry_is_read_at_initialization(device_registry, monkeypatch):
@@ -124,19 +124,23 @@ def test_registry_is_read_at_initialization(device_registry, monkeypatch):
 
 
 @pytest.mark.parametrize("content", [None, "invalid toml", "device = 1", '[[device]]\nname = "broken"'])
-def test_unreadable_registry_revokes_cached_devices(client, device_registry, content):
+def test_a_registry_that_cannot_be_read_lets_nobody_in_and_revokes_nobody(client, device_registry, content):
     assert client.get("/api/status").status_code == 200
     device_registry.path.unlink()
     if content is not None:
         device_registry.path.write_text(content)
 
-    assert client.get("/api/status").status_code == 401
+    response = client.get("/api/status")
+    assert (response.status_code, response.json()) == (503, {"detail": "The list of keys cannot be read"})
+    write_registry(device_registry.path, [(DEVICE_KEY, "test phone", False)])
+    assert client.get("/api/status").status_code == 200
 
 
 def test_a_missing_registry_can_be_created_later(tmp_path):
     path = tmp_path / "new-devices.toml"
     registry = DeviceRegistry(path)
-    assert registry.verify(DEVICE_KEY) is None
+    with pytest.raises(Unreadable):
+        registry.verify(DEVICE_KEY)
     write_registry(path, [(DEVICE_KEY, "phone", False)])
 
     assert registry.verify(DEVICE_KEY) == Device(name="phone", admin=False, services=frozenset({"media"}))

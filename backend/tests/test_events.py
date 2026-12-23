@@ -13,7 +13,7 @@ import config
 import events
 import kodi_client
 
-from .conftest import DEVICE_KEY
+from .conftest import DEVICE_KEY, write_registry
 from .fake_kodi import FakeKodi, until
 
 
@@ -134,6 +134,21 @@ async def test_kodi_goes_and_comes_back(server, tmp_path):
         await phone.hears("player", away=False)
         assert (await phone.post("/api/play", json={"path": str(film)})).status_code == 200
         await phone.hears("player", active=True, people=["test phone"])
+
+
+async def test_a_phone_whose_key_is_gone_hears_no_more(server, device_registry):
+    url, _ = server
+    async with Phone(url) as phone:
+        await phone.hears("catalog")
+        whole = device_registry.path.read_text()
+        # While nobody can say whose key it is, it stays.
+        device_registry.path.write_text("[[device]\n")
+        events.changed("catalog")
+        assert await phone.hears("catalog") == {"revision": events.revision}
+        device_registry.path.write_text(whole)
+        write_registry(device_registry.path, [("another key", "another phone", False)])
+        events.changed("catalog")
+        assert await phone.hears("catalog") is None
 
 
 async def test_events_are_for_known_devices(server):

@@ -28,11 +28,15 @@ class Device:
         return self.admin or SERVICE in self.services
 
 
+class Unreadable(Exception):
+    """The registry cannot be read: nobody gets in, and nobody is told that their key is gone."""
+
+
 class DeviceRegistry:
     def __init__(self, path: Path):
         self.path = path
         self._mtime_ns: int | None = None
-        self._devices: dict[str, Device] = {}
+        self._devices: dict[str, Device] | None = None
         self._lock = Lock()
         self.reload()
 
@@ -73,20 +77,22 @@ class DeviceRegistry:
                         raise ValueError("Invalid device entry")
                     devices[digest] = Device(name=name, admin=admin, services=frozenset(services), person=person)
             except (OSError, ValueError):
-                self._devices = {}
-                self._mtime_ns = None
+                self._devices = self._mtime_ns = None
                 return
             self._devices = devices
             self._mtime_ns = mtime_ns
 
     def verify(self, key: str) -> Device | None:
         self.reload()
+        if self._devices is None:
+            raise Unreadable
         return self._devices.get(hashlib.sha256(key.encode()).hexdigest())
 
     def people(self) -> dict[str, str]:
-        """Who watches here: the id and the name of every person granted this service, in registry order."""
+        """Who watches here: the id and the name of every person granted this service, in registry order; nobody while
+        the registry cannot be read."""
         self.reload()
-        return {device.name: device.person for device in self._devices.values() if device.person and device.granted}
+        return {device.name: device.person for device in (self._devices or {}).values() if device.person and device.granted}
 
 
 registry = DeviceRegistry(config.INCANDENZA_DEVICES)
@@ -94,10 +100,12 @@ registry = DeviceRegistry(config.INCANDENZA_DEVICES)
 
 def require_device(request: Request) -> Device:
     scheme, _, key = request.headers.get("authorization", "").partition(" ")
-    if scheme.lower() == "bearer" and key:
+    try:
         device = registry.verify(key)
-        if device is not None:
-            if not device.granted:
-                raise HTTPException(status_code=403, detail="service not granted")
-            return device
-    raise HTTPException(status_code=401, detail="device key required")
+    except Unreadable:
+        raise HTTPException(status_code=503, detail="The list of keys cannot be read") from None
+    if device is None or scheme.lower() != "bearer":
+        raise HTTPException(status_code=401, detail="device key required")
+    if not device.granted:
+        raise HTTPException(status_code=403, detail="service not granted")
+    return device
