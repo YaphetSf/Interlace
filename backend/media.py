@@ -81,7 +81,7 @@ def parse(data: dict) -> dict | None:
         elif stream.get("codec_type") == "subtitle":
             if not item["codec"]:
                 return None
-            subtitles.append({**item, "forced": bool(disposition.get("forced", 0))})
+            subtitles.append({"index": stream.get("index"), **item, "forced": bool(disposition.get("forced", 0))})
     duration = _number(data.get("format", {}).get("duration"))
     if duration is None:
         duration = _number(video.get("duration"))

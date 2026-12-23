@@ -153,14 +153,14 @@ def test_the_screen_last_watched_on_is_remembered(home):
 def test_play_on_the_tv(home, monkeypatch):
     film, played = str(home.root / FILM), []
 
-    async def play_file(path):
-        assert path == film
+    async def play(*args):
+        played.append(args)
 
-    monkeypatch.setattr("app.kodi.play_file", play_file)
-    monkeypatch.setattr("app.tv_progress.follow", lambda *args: played.append(args))
+    monkeypatch.setattr("app.tv.play", play)
     for body in ({}, {"people": BOTH}, {"people": ["ding"], "position": 0}):
         assert home.tianyi.post("/api/play", json={"path": film} | body).status_code == 200
-    assert [(people, position) for people, _, position in played] == [(["sienna"], None), (BOTH, None), (["ding"], 0)]
+    video = home.root / FILM
+    assert played == [(["sienna"], video, None), (BOTH, video, None), (["ding"], video, 0)]
 
 
 def test_only_people_here_watch(home):
@@ -169,7 +169,7 @@ def test_only_people_here_watch(home):
     assert home.ding.post("/api/progress", json=progress).status_code == 422
     assert home.ding.post("/api/play", json={"path": film, "people": ["nobody"]}).status_code == 422
     assert home.ding.post("/api/player/people", json={"people": []}).status_code == 422
-    assert home.ding.post("/api/player/people", json={"people": ["ding"]}).status_code == 409
+    assert home.ding.post("/api/player/people", json={"people": ["nobody"]}).status_code == 422
 
 
 @pytest.mark.parametrize("path", ["Film.2020.mkv", "/etc/passwd", ""])

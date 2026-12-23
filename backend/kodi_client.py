@@ -1,272 +1,171 @@
+"""The line to Kodi: calls, and what it announces by itself, over one connection."""
+
 import asyncio
+import codecs
+import contextlib
+import itertools
+import json
+import logging
+from collections.abc import AsyncIterator
 from pathlib import Path
 
-import httpx
+logger = logging.getLogger("interlace.kodi")
 
-import config
-from stream_relay import (
-    fork_relay,
-    relay_paused,
-    relay_playback_url,
-    relay_stream_info,
-    relay_token_from_url,
-    release_relay,
-    toggle_relay,
-)
-
-PLAYER_PROPS = [
-    "percentage",
-    "time",
-    "totaltime",
-    "speed",
-    "audiostreams",
-    "currentaudiostream",
-    "videostreams",
-    "currentvideostream",
-    "subtitles",
-    "currentsubtitle",
-    "subtitleenabled",
-]
-
-ITEM_PROPS = ["title", "art", "file", "season", "episode", "showtitle"]
+# Where Kodi listens once `services.esenabled` is on.
+HOST, PORT = "127.0.0.1", 9090
+# Seconds Kodi may take to answer, and between two attempts to reach it.
+ANSWER = 5
+AGAIN = 2
+# Kodi's numbers for its players, and for the queue that each of them plays.
+MUSIC, VIDEO = 0, 1
 
 
-def _secs(t):
-    if not t:
-        return 0
-    return t.get("hours", 0) * 3600 + t.get("minutes", 0) * 60 + t.get("seconds", 0)
+class KodiAway(ConnectionError):
+    """Kodi isn't running or doesn't answer."""
+
+
+class KodiRefused(RuntimeError):
+    """Kodi won't do that, in its own words."""
+
+    def __init__(self, method: str, words: str):
+        super().__init__(f"{method}: {words}")
+        self.method = method
+
+
+def as_time(seconds: float) -> dict:
+    """Seconds as Kodi writes a time."""
+    rest = round(seconds * 1000)
+    hours, rest = divmod(rest, 3_600_000)
+    minutes, rest = divmod(rest, 60_000)
+    return {"hours": hours, "minutes": minutes, "seconds": rest // 1000, "milliseconds": rest % 1000}
+
+
+def as_seconds(time: dict) -> float:
+    return time["hours"] * 3600 + time["minutes"] * 60 + time["seconds"] + time["milliseconds"] / 1000
+
+
+def _request(number: int, method: str, params: dict) -> bytes:
+    return json.dumps({"jsonrpc": "2.0", "id": number, "method": method, "params": params}).encode()
+
+
+async def messages(reader: asyncio.StreamReader) -> AsyncIterator[dict]:
+    """What Kodi sends: one JSON object after the other with nothing in between."""
+    decoder, parse = codecs.getincrementaldecoder("utf-8")(errors="replace"), json.JSONDecoder().raw_decode
+    text = ""
+    while data := await reader.read(64 * 1024):
+        text += decoder.decode(data)
+        while text := text.lstrip():
+            try:
+                message, end = parse(text)
+            except ValueError:
+                break  # its end is still on the way
+            text = text[end:]
+            yield message
 
 
 class Kodi:
     def __init__(self):
-        self.url = config.KODI_RPC_URL
-        self.auth = (config.KODI_USER, config.KODI_PASS)
-        self._client = httpx.AsyncClient(timeout=10, auth=self.auth)
-        # Serializes relay restarts so rapid seeks can't fork multiple
-        # competing ffmpeg pipes for the same playback.
-        self._relay_restart_lock = asyncio.Lock()
+        # What Kodi announces, as (method, data), in order. "connected", "lost" and "subtitle", for one it was sent, are
+        # this connection's own.
+        self.heard: asyncio.Queue[tuple[str, dict]] = asyncio.Queue()
+        self._writer: asyncio.StreamWriter | None = None
+        self._answers: dict[int, asyncio.Future] = {}
+        self._numbers = itertools.count(1)
+        self._task: asyncio.Task | None = None
 
-    async def close(self):
-        await self._client.aclose()
+    @property
+    def away(self) -> bool:
+        return self._writer is None
 
-    async def _call(self, method, params=None):
-        payload = {"jsonrpc": "2.0", "id": "ic", "method": method, "params": params or {}}
-        r = await self._client.post(self.url, json=payload)
-        r.raise_for_status()
-        data = r.json()
-        if "error" in data:
-            raise RuntimeError(data["error"].get("message", "kodi error"))
-        return data.get("result")
+    def start(self) -> None:
+        self.heard = asyncio.Queue()
+        self._task = asyncio.create_task(self._stay_connected())
 
-    async def _active_player(self):
-        players = await self._call("Player.GetActivePlayers") or []
-        for p in players:
-            if p.get("type") in ("video", "audio"):
-                return p["playerid"]
-        return players[0]["playerid"] if players else None
+    async def close(self) -> None:
+        if self._task:
+            self._task.cancel()
+            await asyncio.gather(self._task, return_exceptions=True)
 
-    async def play_file(self, path):
-        # Some Kodi builds (seen on v21/Omega) reject the documented
-        # {"item": {"file": ...}} form with "Invalid params", and the
-        # {"item": {"path": <file>}} form treats the file as a directory
-        # (GetDirectory error) so nothing plays. The reliable path: load the
-        # file's folder into the video playlist, then open it at the file's
-        # position. Siblings stay queued after it (handy for episodes), except
-        # those of a loose file, which are other titles.
-        parent = path.rsplit("/", 1)[0] + "/" if "/" in path else path
-        loose = Path(path).parent == config.DOWNLOAD_DIR.resolve()
-        base = path.rsplit("/", 1)[-1]
-        await self._call("Playlist.Clear", {"playlistid": 1})
-        await self._call(
-            "Playlist.Add",
-            {"playlistid": 1, "item": {"file": path} if loose else {"directory": parent, "media": "video"}},
-        )
-        listing = await self._call("Playlist.GetItems", {"playlistid": 1, "properties": ["file"]}) or {}
-        entries = listing.get("items") or []
-        position = next(
-            (i for i, it in enumerate(entries) if it.get("file") == path),
-            None,
-        )
-        if position is None:
-            position = next(
-                (i for i, it in enumerate(entries) if it.get("label") == base),
-                None,
-            )
-        if position is None:
-            raise RuntimeError(f"file not found in folder listing: {path}")
-        return await self._call(
-            "Player.Open", {"item": {"playlistid": 1, "position": position}}
-        )
+    async def call(self, method: str, **params):
+        if self._writer is None:
+            raise KodiAway("Kodi isn't running")
+        number = next(self._numbers)
+        answer = self._answers[number] = asyncio.get_running_loop().create_future()
+        self._writer.write(_request(number, method, params))
+        try:
+            async with asyncio.timeout(ANSWER):
+                message = await answer
+        except TimeoutError:
+            # It is back once it answers on a new connection.
+            if self._writer:
+                self._writer.close()
+            raise KodiAway(f"Kodi doesn't answer {method}") from None
+        finally:
+            del self._answers[number]
+        if error := message.get("error"):
+            raise KodiRefused(method, error.get("message"))
+        return message.get("result")
 
-    async def play_stream(self, url):
-        await self._call("Playlist.Clear", {"playlistid": 1})
-        await self._call(
-            "Playlist.Add",
-            {"playlistid": 1, "item": {"file": url}},
-        )
-        return await self._call(
-            "Player.Open", {"item": {"playlistid": 1, "position": 0}}
-        )
+    async def playing_file(self) -> str | None:
+        for player in await self.call("Player.GetActivePlayers"):
+            if player["type"] in ("video", "audio"):
+                item = await self.call("Player.GetItem", playerid=player["playerid"], properties=["file"])
+                return item["item"].get("file") or None
+        return None
 
-    async def now_playing(self):
-        app = await self._call("Application.GetProperties", {"properties": ["volume", "muted"]})
-        pid = await self._active_player()
-        if pid is None:
-            return {"active": False, "volume": app.get("volume"), "muted": app.get("muted")}
-        props = await self._call(
-            "Player.GetProperties", {"playerid": pid, "properties": PLAYER_PROPS}
-        )
-        item = (await self._call("Player.GetItem", {"playerid": pid, "properties": ITEM_PROPS})).get("item", {})
-        file = item.get("file", "")
-        relay_token = relay_token_from_url(file)
-        time_secs = _secs(props.get("time"))
-        total_secs = _secs(props.get("totaltime"))
-        percentage = props.get("percentage", 0)
-        if relay_token:
-            # The relay is a live ffmpeg pipe, so Kodi only knows the time
-            # elapsed since the pipe (re)started and no duration. Reconstruct
-            # the absolute position from the relay's start offset and the
-            # duration yt-dlp reported.
-            info = relay_stream_info(relay_token) or {}
-            time_secs += int(float(info.get("start_offset") or 0))
-            duration = float(info.get("duration") or 0)
-            if duration > 0:
-                total_secs = int(duration)
-                percentage = min(100.0, time_secs / duration * 100)
-        return {
-            "active": True,
-            "playerid": pid,
-            "title": item.get("title") or item.get("label") or "",
-            "file": file,
-            "percentage": percentage,
-            "time": time_secs,
-            "totaltime": total_secs,
-            "speed": 0 if relay_token and relay_paused(relay_token) else props.get("speed", 0),
-            "audiostreams": props.get("audiostreams", []),
-            "currentaudiostream": props.get("currentaudiostream", {}),
-            "videostreams": props.get("videostreams", []),
-            "currentvideostream": props.get("currentvideostream", {}),
-            "subtitles": props.get("subtitles", []),
-            "currentsubtitle": props.get("currentsubtitle", {}),
-            "subtitleenabled": props.get("subtitleenabled", False),
-            "volume": app.get("volume"),
-            "muted": app.get("muted"),
-        }
-
-    async def play_pause(self):
-        pid = await self._active_player()
-        if pid is None:
-            return None
-        relay_token = await self._relay_token_for_player(pid)
-        if relay_token:
-            return {"paused": toggle_relay(relay_token)}
-        return await self._call("Player.PlayPause", {"playerid": pid})
-
-    async def stop(self):
-        pid = await self._active_player()
-        if pid is None:
-            return None
-        relay_token = await self._relay_token_for_player(pid)
-        result = await self._call("Player.Stop", {"playerid": pid})
-        if relay_token:
-            release_relay(relay_token)
-        return result
-
-    async def _relay_token_for_player(self, pid):
-        item = (await self._call("Player.GetItem", {"playerid": pid, "properties": ["file"]})).get("item", {})
-        return relay_token_from_url(item.get("file", ""))
-
-    async def _relay_restart_at(self, token, seconds):
-        # The relay pipe itself can't seek; start a fresh ffmpeg at the target
-        # offset and point Kodi at the new relay URL.
-        async with self._relay_restart_lock:
-            info = relay_stream_info(token)
-            if info is None:
-                # A concurrent seek already replaced this relay; ignore.
-                return {"superseded": True}
-            duration = float(info.get("duration") or 0)
-            if duration > 0:
-                seconds = min(seconds, max(0.0, duration - 5))
-            seconds = max(0.0, seconds)
-            new_token = fork_relay(token, seconds)
-            await self.play_stream(relay_playback_url(new_token))
-            release_relay(token)
-            return {"seconds": int(seconds)}
-
-    async def seek(self, percentage):
-        pid = await self._active_player()
-        if pid is None:
-            return None
-        token = await self._relay_token_for_player(pid)
-        if token:
-            duration = float((relay_stream_info(token) or {}).get("duration") or 0)
-            if duration <= 0:
-                raise RuntimeError("stream duration is unknown; cannot seek this stream")
-            return await self._relay_restart_at(token, duration * float(percentage) / 100.0)
-        return await self._call(
-            "Player.Seek", {"playerid": pid, "value": {"percentage": float(percentage)}}
-        )
-
-    async def skip(self, seconds):
-        # Relative seek: Kodi jumps `seconds` from its own current position, so
-        # the result is accurate regardless of how stale the caller's clock is.
-        pid = await self._active_player()
-        if pid is None:
-            return None
-        token = await self._relay_token_for_player(pid)
-        if token:
-            props = await self._call("Player.GetProperties", {"playerid": pid, "properties": ["time"]})
-            offset = float((relay_stream_info(token) or {}).get("start_offset") or 0)
-            return await self._relay_restart_at(token, offset + _secs(props.get("time")) + int(seconds))
-        return await self._call(
-            "Player.Seek", {"playerid": pid, "value": {"seconds": int(seconds)}}
-        )
-
-    async def set_audio(self, index):
-        pid = await self._active_player()
-        if pid is None:
-            return None
-        return await self._call("Player.SetAudioStream", {"playerid": pid, "stream": int(index)})
-
-    async def set_video(self, index):
-        pid = await self._active_player()
-        if pid is None:
-            return None
-        return await self._call("Player.SetVideoStream", {"playerid": pid, "stream": int(index)})
-
-    async def set_subtitle(self, value):
-        pid = await self._active_player()
-        if pid is None:
-            return None
-        if isinstance(value, str) and value.isdigit():
-            value = int(value)
-        params = {"playerid": pid, "subtitle": value}
-        if isinstance(value, int):
-            params["enable"] = True
-        return await self._call("Player.SetSubtitle", params)
-
-    async def playing_file(self):
-        pid = await self._active_player()
-        if pid is None:
-            return None
-        item = (await self._call("Player.GetItem", {"playerid": pid, "properties": ["file"]})).get("item", {})
-        return item.get("file") or None
-
-    async def add_subtitle(self, video_path, subtitle_path):
-        pid = await self._active_player()
-        if pid is None:
+    async def add_subtitle(self, video_path: str, subtitle_path: str) -> bool:
+        """Loads and shows a subtitle file, unless something else plays by now."""
+        if await self.playing_file() != video_path:
             return False
-        item = (await self._call("Player.GetItem", {"playerid": pid, "properties": ["file"]})).get("item", {})
-        if item.get("file") != video_path:
-            return False
-        await self._call("Player.AddSubtitle", {"playerid": pid, "subtitle": subtitle_path})
+        await self.load_subtitle(VIDEO, subtitle_path)
+        self.heard.put_nowait(("subtitle", {"path": subtitle_path}))
         return True
 
-    async def set_volume(self, level):
-        return await self._call("Application.SetVolume", {"volume": int(level)})
+    async def load_subtitle(self, player: int, path: str) -> None:
+        """Loads and shows a subtitle file."""
+        await self.look_for(path)
+        await self.call("Player.AddSubtitle", playerid=player, subtitle=path)
 
-    async def set_mute(self, muted):
-        return await self._call("Application.SetMute", {"mute": bool(muted)})
+    async def look_for(self, *files: str) -> None:
+        """Has Kodi list the folders of these files again. It listed one when it last played something there, and takes
+        what came since for missing. It lists them to find music, and refuses since there is none."""
+        folders = {str(Path(file).parent) for file in files}
+        with contextlib.suppress(KodiRefused):
+            await self.call("Playlist.Add", playlistid=MUSIC, item=[{"directory": folder} for folder in folders])
 
-    async def exec_action(self, action):
-        return await self._call("Input.ExecuteAction", {"action": action})
+    async def _stay_connected(self) -> None:
+        while True:
+            with contextlib.suppress(OSError):
+                await self._connect()
+            await asyncio.sleep(AGAIN)
+
+    async def _connect(self) -> None:
+        """One connection, for as long as Kodi answers on it."""
+        reader, writer = await asyncio.open_connection(HOST, PORT)
+        try:
+            incoming = messages(reader)
+            # A frozen Kodi takes a connection too, and says nothing.
+            writer.write(_request(0, "JSONRPC.Ping", {}))
+            async with asyncio.timeout(ANSWER):
+                if not await anext(incoming, None):
+                    return
+            logger.info("Kodi is there")
+            self._writer = writer
+            self.heard.put_nowait(("connected", {}))
+            async for message in incoming:
+                self._take(message)
+        finally:
+            writer.close()
+            if self._writer:
+                logger.info("Kodi went away")
+                self._writer = None
+                for answer in self._answers.values():
+                    if not answer.done():
+                        answer.set_exception(KodiAway("Kodi went away"))
+                self.heard.put_nowait(("lost", {}))
+
+    def _take(self, message: dict) -> None:
+        if method := message.get("method"):
+            self.heard.put_nowait((method, (message.get("params") or {}).get("data") or {}))
+        elif (answer := self._answers.get(message.get("id"))) and not answer.done():
+            answer.set_result(message)

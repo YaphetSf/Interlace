@@ -4,6 +4,7 @@ from fastapi.testclient import TestClient
 
 from app import api, app
 from auth import Device, DeviceRegistry, require_device
+from stream_relay import relays
 
 from .conftest import DEVICE_KEY, write_registry
 
@@ -159,11 +160,11 @@ def test_relay_refuses_non_loopback_peers(method, host, with_key):
 @pytest.mark.parametrize("method", ["GET", "HEAD"])
 @pytest.mark.parametrize("host", ["127.0.0.1", "127.0.0.2", "::1", "::ffff:127.0.0.1"])
 def test_relay_serves_loopback_without_a_key(monkeypatch, method, host):
-    async def relay(token):
-        assert token == "token"
-        yield b"media stream"
+    class Relay:
+        async def read(self):
+            yield b"media stream"
 
-    monkeypatch.setattr("app.relay_stream", relay)
+    monkeypatch.setitem(relays, "token", Relay())
     client = TestClient(app, client=(host, 50000))
 
     response = client.request(method, "/api/stream/relay/token")
@@ -171,6 +172,8 @@ def test_relay_serves_loopback_without_a_key(monkeypatch, method, host):
     assert response.status_code == 200
     assert response.headers["Content-Type"] == "video/x-matroska"
     assert response.content == (b"media stream" if method == "GET" else b"")
+    if method == "GET":
+        assert client.get("/api/stream/relay/another").status_code == 404
 
 
 @pytest.mark.parametrize("path", ["/", "/assets/app.js", "/videos/movie.mp4", "/docs", "/redoc", "/openapi.json"])

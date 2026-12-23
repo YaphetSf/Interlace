@@ -1,321 +1,106 @@
-import pytest
-from pytest_httpx import HTTPXMock
+"""The line to Kodi: messages with nothing between them, over a connection that comes and goes."""
 
-from kodi_client import Kodi
+import asyncio
+
+import pytest
+
+import kodi_client
+from kodi_client import Kodi, KodiAway, KodiRefused, as_seconds, as_time, messages
+
+from .fake_kodi import FakeKodi, until
 
 
 @pytest.fixture
-def kodi():
-    return Kodi()
-
-
-async def test_ping(kodi: Kodi, httpx_mock: HTTPXMock):
-    httpx_mock.add_response(
-        json={"jsonrpc": "2.0", "id": "ic", "result": "pong"},
-    )
-    result = await kodi._call("JSONRPC.Ping")
-    assert result == "pong"
-
-
-async def test_play_file(kodi: Kodi, httpx_mock: HTTPXMock):
-    calls = []
-
-    async def call(method, params=None):
-        calls.append((method, params))
-        if method == "Playlist.GetItems":
-            return {"items": [{"file": "/path/to/video.mkv"}]}
-        return "OK"
-
-    kodi._call = call
-    result = await kodi.play_file("/path/to/video.mkv")
-
-    assert result == "OK"
-    assert calls == [
-        ("Playlist.Clear", {"playlistid": 1}),
-        (
-            "Playlist.Add",
-            {
-                "playlistid": 1,
-                "item": {"directory": "/path/to/", "media": "video"},
-            },
-        ),
-        (
-            "Playlist.GetItems",
-            {"playlistid": 1, "properties": ["file"]},
-        ),
-        ("Player.Open", {"item": {"playlistid": 1, "position": 0}}),
-    ]
-
-
-async def test_a_loose_film_plays_without_the_films_beside_it(kodi: Kodi, tmp_path, monkeypatch):
-    monkeypatch.setattr("config.DOWNLOAD_DIR", tmp_path)
-    film = str(tmp_path.resolve() / "Film.2020.mkv")
-    calls = []
-
-    async def call(method, params=None):
-        calls.append((method, params))
-        return {"items": [{"file": film}]} if method == "Playlist.GetItems" else "OK"
-
-    kodi._call = call
-    await kodi.play_file(film)
-
-    assert calls[1] == ("Playlist.Add", {"playlistid": 1, "item": {"file": film}})
-
-
-async def test_play_stream(kodi: Kodi, httpx_mock: HTTPXMock):
-    calls = []
-
-    async def call(method, params=None):
-        calls.append((method, params))
-        return "OK"
-
-    kodi._call = call
-    result = await kodi.play_stream("https://cdn.example.com/video.m3u8")
-
-    assert result == "OK"
-    assert calls == [
-        ("Playlist.Clear", {"playlistid": 1}),
-        (
-            "Playlist.Add",
-            {
-                "playlistid": 1,
-                "item": {"file": "https://cdn.example.com/video.m3u8"},
-            },
-        ),
-        ("Player.Open", {"item": {"playlistid": 1, "position": 0}}),
-    ]
-
-
-async def test_now_playing_active(kodi: Kodi, httpx_mock: HTTPXMock):
-    httpx_mock.add_response(
-        json={"jsonrpc": "2.0", "id": "ic", "result": {"volume": 80, "muted": False}},
-    )
-    httpx_mock.add_response(
-        json={"jsonrpc": "2.0", "id": "ic", "result": [{"playerid": 1, "type": "video"}]},
-    )
-    httpx_mock.add_response(
-        json={"jsonrpc": "2.0", "id": "ic", "result": {
-            "percentage": 50.0, "time": {"hours": 0, "minutes": 10, "seconds": 0},
-            "totaltime": {"hours": 0, "minutes": 20, "seconds": 0},
-            "speed": 1, "audiostreams": [], "currentaudiostream": {},
-            "videostreams": [], "currentvideostream": {},
-            "subtitles": [], "currentsubtitle": {}, "subtitleenabled": False,
-        }},
-    )
-    httpx_mock.add_response(
-        json={"jsonrpc": "2.0", "id": "ic", "result": {"item": {"title": "Test Video", "file": "/path/to/video.mkv"}}},
-    )
-    state = await kodi.now_playing()
-    assert state["active"] is True
-    assert state["title"] == "Test Video"
-    assert state["percentage"] == 50.0
-    assert state["time"] == 600
-    assert state["totaltime"] == 1200
-
-
-async def test_now_playing_no_active_player(kodi: Kodi, httpx_mock: HTTPXMock):
-    httpx_mock.add_response(
-        json={"jsonrpc": "2.0", "id": "ic", "result": {"volume": 50, "muted": True}},
-    )
-    httpx_mock.add_response(
-        json={"jsonrpc": "2.0", "id": "ic", "result": []},
-    )
-    state = await kodi.now_playing()
-    assert state["active"] is False
-    assert state["volume"] == 50
-    assert state["muted"] is True
-
-
-async def test_play_pause(kodi: Kodi, httpx_mock: HTTPXMock):
-    httpx_mock.add_response(
-        json={"jsonrpc": "2.0", "id": "ic", "result": [{"playerid": 1, "type": "video"}]},
-    )
-    httpx_mock.add_response(
-        json={"jsonrpc": "2.0", "id": "ic", "result": {"item": {"file": "/path/to/video.mkv"}}},
-    )
-    httpx_mock.add_response(
-        json={"jsonrpc": "2.0", "id": "ic", "result": "OK"},
-    )
-    result = await kodi.play_pause()
-    assert result == "OK"
-
-
-async def test_play_pause_toggles_relay(kodi: Kodi, monkeypatch):
-    calls = []
-
-    async def call(method, params=None):
-        calls.append((method, params))
-        if method == "Player.GetActivePlayers":
-            return [{"playerid": 1, "type": "video"}]
-        return {"item": {"file": "http://127.0.0.1:8000/api/stream/relay/token"}}
-
-    kodi._call = call
-    monkeypatch.setattr("kodi_client.relay_token_from_url", lambda _: "token")
-    monkeypatch.setattr("kodi_client.toggle_relay", lambda _: True)
-
-    result = await kodi.play_pause()
-
-    assert result == {"paused": True}
-    assert all(method != "Player.PlayPause" for method, _ in calls)
-
-
-async def test_seek(kodi: Kodi, httpx_mock: HTTPXMock):
-    httpx_mock.add_response(
-        json={"jsonrpc": "2.0", "id": "ic", "result": [{"playerid": 1, "type": "video"}]},
-    )
-    httpx_mock.add_response(
-        json={"jsonrpc": "2.0", "id": "ic", "result": {"item": {"file": "/path/to/video.mkv"}}},
-    )
-    httpx_mock.add_response(
-        json={"jsonrpc": "2.0", "id": "ic", "result": "OK"},
-    )
-    result = await kodi.seek(75.0)
-    assert result == "OK"
-
-
-async def test_seek_relay_restarts_relay_at_offset(kodi: Kodi, monkeypatch):
-    calls = []
-
-    async def call(method, params=None):
-        calls.append((method, params))
-        if method == "Player.GetActivePlayers":
-            return [{"playerid": 1, "type": "video"}]
-        if method == "Player.GetItem":
-            return {"item": {"file": "http://127.0.0.1:8000/api/stream/relay/old"}}
-        return "OK"
-
-    kodi._call = call
-    forked = {}
-
-    def fake_fork(token, offset):
-        forked["offset"] = offset
-        return "new"
-
-    monkeypatch.setattr("kodi_client.relay_token_from_url", lambda _: "old")
-    monkeypatch.setattr("kodi_client.relay_stream_info", lambda _: {"duration": 600.0})
-    monkeypatch.setattr("kodi_client.fork_relay", fake_fork)
-    monkeypatch.setattr("kodi_client.relay_playback_url", lambda token: f"http://127.0.0.1:8000/api/stream/relay/{token}")
-    released = []
-    monkeypatch.setattr("kodi_client.release_relay", released.append)
-
-    result = await kodi.seek(50.0)
-
-    assert result == {"seconds": 300}
-    assert forked["offset"] == 300.0
-    assert released == ["old"]
-    # Kodi was pointed at the new relay URL instead of being asked to seek
-    assert ("Playlist.Add", {"playlistid": 1, "item": {"file": "http://127.0.0.1:8000/api/stream/relay/new"}}) in calls
-    assert all(method != "Player.Seek" for method, _ in calls)
-
-
-async def test_now_playing_relay_reports_absolute_position(kodi: Kodi, monkeypatch):
-    async def call(method, params=None):
-        if method == "Application.GetProperties":
-            return {"volume": 80, "muted": False}
-        if method == "Player.GetActivePlayers":
-            return [{"playerid": 1, "type": "video"}]
-        if method == "Player.GetProperties":
-            return {
-                "percentage": 99.0,  # bogus: Kodi can't know the pipe's duration
-                "time": {"hours": 0, "minutes": 1, "seconds": 30},
-                "totaltime": {"hours": 0, "minutes": 0, "seconds": 0},
-                "speed": 1,
-            }
-        return {"item": {"file": "http://127.0.0.1:8000/api/stream/relay/tok"}}
-
-    kodi._call = call
-    monkeypatch.setattr("kodi_client.relay_token_from_url", lambda _: "tok")
-    monkeypatch.setattr("kodi_client.relay_paused", lambda _: False)
-    monkeypatch.setattr(
-        "kodi_client.relay_stream_info",
-        lambda _: {"duration": 600.0, "start_offset": 210.0},
-    )
-
-    state = await kodi.now_playing()
-
-    assert state["time"] == 300  # 210s offset + 90s played
-    assert state["totaltime"] == 600
-    assert state["percentage"] == 50.0
-
-
-async def test_set_volume(kodi: Kodi, httpx_mock: HTTPXMock):
-    httpx_mock.add_response(
-        json={"jsonrpc": "2.0", "id": "ic", "result": 90},
-    )
-    result = await kodi.set_volume(90)
-    assert result == 90
-
-
-async def test_set_mute(kodi: Kodi, httpx_mock: HTTPXMock):
-    httpx_mock.add_response(
-        json={"jsonrpc": "2.0", "id": "ic", "result": "OK"},
-    )
-    result = await kodi.set_mute(True)
-    assert result == "OK"
-
-
-async def test_exec_action(kodi: Kodi, httpx_mock: HTTPXMock):
-    httpx_mock.add_response(
-        json={"jsonrpc": "2.0", "id": "ic", "result": "OK"},
-    )
-    result = await kodi.exec_action("subtitledelayplus")
-    assert result == "OK"
-
-
-async def test_playing_file(kodi: Kodi):
-    async def call(method, params=None):
-        if method == "Player.GetActivePlayers":
-            return [{"playerid": 1, "type": "video"}]
-        return {"item": {"file": "http://127.0.0.1:8000/api/stream/relay/abc"}}
-
-    kodi._call = call
-    assert await kodi.playing_file() == "http://127.0.0.1:8000/api/stream/relay/abc"
-
-
-async def test_playing_file_when_idle(kodi: Kodi):
-    async def call(method, params=None):
-        return []
-
-    kodi._call = call
-    assert await kodi.playing_file() is None
-
-
-async def test_add_subtitle_to_matching_video(kodi: Kodi):
-    calls = []
-
-    async def call(method, params=None):
-        calls.append((method, params))
-        if method == "Player.GetActivePlayers":
-            return [{"playerid": 1, "type": "video"}]
-        if method == "Player.GetItem":
-            return {"item": {"file": "/videos/movie.mp4"}}
-        return "OK"
-
-    kodi._call = call
-    assert await kodi.add_subtitle("/videos/movie.mp4", "/videos/movie.srt") is True
-    assert calls[-1] == (
-        "Player.AddSubtitle",
-        {"playerid": 1, "subtitle": "/videos/movie.srt"},
-    )
-
-
-async def test_add_subtitle_skips_unrelated_video(kodi: Kodi):
-    calls = []
-
-    async def call(method, params=None):
-        calls.append(method)
-        if method == "Player.GetActivePlayers":
-            return [{"playerid": 1, "type": "video"}]
-        return {"item": {"file": "/videos/other.mp4"}}
-
-    kodi._call = call
-    assert await kodi.add_subtitle("/videos/movie.mp4", "/videos/movie.srt") is False
-    assert "Player.AddSubtitle" not in calls
-
-
-async def test_kodi_error_response(kodi: Kodi, httpx_mock: HTTPXMock):
-    httpx_mock.add_response(
-        json={"jsonrpc": "2.0", "id": "ic", "error": {"message": "kodi barfed"}},
-    )
-    with pytest.raises(RuntimeError, match="kodi barfed"):
-        await kodi.play_file("/some/file.mkv")
+async def kodi(monkeypatch):
+    monkeypatch.setattr(kodi_client, "AGAIN", 0.02)
+    kodi = FakeKodi()
+    monkeypatch.setattr(kodi_client, "PORT", await kodi.start())
+    yield kodi
+    await kodi.close()
+
+
+@pytest.fixture
+async def line(kodi):
+    line = Kodi()
+    line.start()
+    await until(lambda: not line.away)
+    yield line
+    await line.close()
+
+
+async def read(*pieces: bytes) -> list[dict]:
+    reader, heard = asyncio.StreamReader(), []
+
+    async def listen():
+        async for message in messages(reader):
+            heard.append(message)
+
+    task = asyncio.create_task(listen())
+    for piece in pieces:
+        reader.feed_data(piece)
+        await asyncio.sleep(0.001)
+    reader.feed_eof()
+    await task
+    return heard
+
+
+@pytest.mark.parametrize(
+    "pieces",
+    [
+        ['{"id":1,"a":"}{"}{"id":2}'],
+        ['{"id":1,"a"', ':"}{"}{"i', 'd":2}'],
+        ['{"id":1,"a":"}{"}\n', '\n {"id":2}\n'],
+    ],
+)
+async def test_messages_come_in_any_pieces(pieces):
+    assert await read(*(piece.encode() for piece in pieces)) == [{"id": 1, "a": "}{"}, {"id": 2}]
+
+
+async def test_a_letter_may_be_cut_in_two():
+    text = '{"label":"片"}'.encode()
+    assert await read(text[:11], text[11:]) == [{"label": "片"}]
+
+
+@pytest.mark.parametrize("seconds", [0, 59.999, 3723.045, 36000])
+def test_times(seconds):
+    assert as_seconds(as_time(seconds)) == pytest.approx(seconds)
+
+
+async def test_an_answer_and_a_refusal(kodi, line):
+    assert await line.call("Application.SetVolume", volume=30) == 30
+    with pytest.raises(KodiRefused, match="Player.PlayPause: Failed to execute method.") as refused:
+        await line.call("Player.PlayPause", playerid=1, play=True)
+    assert refused.value.method == "Player.PlayPause"
+
+
+async def test_a_dropped_connection_ends_the_calls_and_comes_back(kodi, line):
+    kodi.frozen = True
+    call = asyncio.create_task(line.call("Application.SetVolume", volume=30))
+    await asyncio.sleep(0.01)
+    port = kodi_client.PORT
+    await kodi.close()
+    with pytest.raises(KodiAway):
+        await call
+    assert line.away
+    with pytest.raises(KodiAway, match="Kodi isn't running"):
+        await line.call("Application.SetVolume", volume=30)
+    kodi.frozen = False
+    await kodi.start(port)
+    await until(lambda: not line.away)
+    heard = [line.heard.get_nowait()[0] for _ in range(line.heard.qsize())]
+    assert heard == ["connected", "lost", "connected"]
+
+
+async def test_a_subtitle_is_loaded_for_the_video_that_is_on(kodi, line, tmp_path):
+    video = tmp_path / "Film.mkv"
+    video.touch()
+    assert await line.playing_file() is None
+    kodi.films[str(video)] = 100
+    kodi.put_on(str(video))
+    assert await line.playing_file() == str(video)
+    # Kodi listed the folder when the video began.
+    subtitle = video.with_name("Film.en.srt")
+    subtitle.write_text("1\n")
+    assert not await line.add_subtitle("/another.mkv", str(subtitle)) and kodi.calls == []
+    assert await line.add_subtitle(str(video), str(subtitle))
+    assert kodi.calls[-1] == ("Player.AddSubtitle", {"playerid": 1, "subtitle": str(subtitle)}) and kodi.shown == 0

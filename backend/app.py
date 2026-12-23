@@ -6,6 +6,7 @@ import secrets
 import shutil
 import tempfile
 import time
+from collections.abc import AsyncIterator
 from contextlib import asynccontextmanager
 from ipaddress import IPv6Address, ip_address
 from pathlib import Path
@@ -15,21 +16,23 @@ from urllib.parse import quote
 import psutil
 from fastapi import APIRouter, Depends, FastAPI, File, Form, HTTPException, Query, Request, UploadFile
 from fastapi.responses import FileResponse, JSONResponse, Response, StreamingResponse
+from fastapi.sse import EventSourceResponse, ServerSentEvent
 from pydantic import BaseModel, Field
 from starlette.concurrency import run_in_threadpool
 
 import auth
 import bookmarks
 import config
+import events
 import library as catalog_library
 from aria2_client import Aria2
 from auth import Device, require_device
-from kodi_client import Kodi
+from kodi_client import Kodi, KodiAway, KodiRefused
 from library import SUBTITLE_SUFFIXES as _SUBTITLE_SUFFIXES
 from library import VIDEO_EXT
-from stream_relay import StreamRelayError, register_relay, relay_playback_url, relay_stream
-from stream_resolver import StreamResolutionError, resolve_stream
-from tv_progress import TVProgress
+from stream_relay import StreamRelayError, relays
+from stream_resolver import StreamResolutionError
+from tv import TV, NotNow
 
 # (timestamp, bytes_recv, bytes_sent) for network speed delta
 _net_snapshot: tuple[float, int, int] | None = None
@@ -92,10 +95,12 @@ def configure_upload_temp_dir():
 async def lifespan(app: FastAPI):
     configure_upload_temp_dir()
     logger.info("starting interlace, version=%s", config.INTERLACE_VERSION)
+    kodi.start()
+    tv.start()
     yield
     logger.info("shutting down interlace")
     await run_in_threadpool(catalog_library.close_media_probes)
-    await tv_progress.close()
+    await tv.close()
     await aria2.close()
     await kodi.close()
 
@@ -122,7 +127,7 @@ def loopback_only(request: Request):
 
 aria2 = Aria2()
 kodi = Kodi()
-tv_progress = TVProgress(kodi)
+tv = TV(kodi)
 
 
 def _person(device: Annotated[Device, Depends(require_device)]) -> str:
@@ -142,6 +147,33 @@ async def not_found(request: Request, error: catalog_library.NotFound):
 async def tmdb_failed(request: Request, error: catalog_library.TMDBError):
     logger.warning("TMDB matching failed: %s", error)
     return JSONResponse({"detail": f"tmdb: {error}"}, 502)
+
+
+@app.exception_handler(KodiAway)
+async def kodi_away(request: Request, error: KodiAway):
+    return JSONResponse({"detail": "Kodi isn't running"}, 503)
+
+
+@app.exception_handler(KodiRefused)
+async def kodi_refused(request: Request, error: KodiRefused):
+    logger.warning("Kodi refused %s", error)
+    did_not = "start it" if error.method == "Player.Open" else "do that"
+    return JSONResponse({"detail": f"The TV did not {did_not}"}, 502)
+
+
+@app.exception_handler(NotNow)
+async def not_now(request: Request, error: NotNow):
+    return JSONResponse({"detail": str(error)}, 409)
+
+
+@app.exception_handler(StreamResolutionError)
+async def no_video(request: Request, error: StreamResolutionError):
+    return JSONResponse({"detail": str(error)}, 400)
+
+
+@app.exception_handler(StreamRelayError)
+async def no_stream(request: Request, error: StreamRelayError):
+    return JSONResponse({"detail": str(error)}, 502)
 
 
 def library_path(path: str, *, allow_root: bool = False) -> Path:
@@ -231,8 +263,16 @@ class TitleIn(BaseModel):
     id: str
 
 
+class PausedIn(BaseModel):
+    paused: bool
+
+
+class LastIn(BaseModel):
+    last: bool
+
+
 class SeekIn(BaseModel):
-    percentage: float
+    percentage: float = Field(ge=0, allow_inf_nan=False)
 
 
 class SkipIn(BaseModel):
@@ -244,7 +284,7 @@ class IndexIn(BaseModel):
 
 
 class SubIn(BaseModel):
-    value: str | int
+    value: int | Literal["off", "on", "next", "previous"]
 
 
 class VolIn(BaseModel):
@@ -256,7 +296,10 @@ class MuteIn(BaseModel):
 
 
 class DelayIn(BaseModel):
-    direction: str  # "minus" | "plus"
+    """`steps` are Kodi's, 25 ms each."""
+
+    direction: Literal["minus", "plus"]
+    steps: int = Field(default=1, ge=1, le=400)
 
 
 @api.get("/api/health")
@@ -658,6 +701,7 @@ async def delete_library_item(body: DeleteIn, person: Person):
         if not target_path.exists():
             raise HTTPException(status_code=404, detail="Path not found.")
 
+        await tv.leave(target_path)
         if target_path.is_dir():
             # Recursively remove the whole folder and everything inside it.
             shutil.rmtree(target_path)
@@ -739,6 +783,8 @@ async def catalog_unwatched(body: TitleIn, person: Person):
 
 @api.delete("/api/catalog/title")
 async def catalog_delete(body: TitleIn, person: Person):
+    title = await run_in_threadpool(catalog_library.scan_title, body.id)
+    await tv.leave(config.DOWNLOAD_DIR.resolve() / title["id"])
     try:
         return await changed(person, catalog_library.delete_title, body.id)
     except OSError as e:
@@ -781,10 +827,24 @@ def get_progress(path: str):
     return bookmarks.progress(library_video(path))
 
 
+# Whether the catalogs of the phones are about to hear where one of them is.
+_progress_told: asyncio.TimerHandle | None = None
+
+
+def _tell_progress() -> None:
+    global _progress_told
+    _progress_told = None
+    events.changed("catalog")
+
+
 @api.post("/api/progress")
-def save_progress(body: ProgressIn, person: Person):
-    people = viewers(body.people, person)
-    bookmarks.save_progress(people, library_video(body.path), body.position, body.duration, body.sitting)
+async def save_progress(body: ProgressIn, person: Person):
+    """A phone's player calls this every few seconds; whoever follows the catalog hears of it once a minute."""
+    global _progress_told
+    video, people = library_video(body.path), viewers(body.people, person)
+    await run_in_threadpool(bookmarks.save_progress, people, video, body.position, body.duration, body.sitting)
+    if _progress_told is None:
+        _progress_told = asyncio.get_running_loop().call_later(60, _tell_progress)
     return {"ok": True}
 
 
@@ -810,50 +870,22 @@ async def play(body: PlayIn, person: Person):
         else await run_in_threadpool(bookmarks.company, person, bookmarks.title_id(video), "tv")
     )
     logger.info("play requested: path=%r", body.path)
-    try:
-        await kodi.play_file(str(video))
-        tv_progress.follow(people, video, body.position)
-        return {"ok": True}
-    except Exception as e:
-        logger.error("kodi play_file failed for path=%r: %s", body.path, e)
-        raise HTTPException(502, f"kodi: {e}")
+    await tv.play(people, video, body.position)
+    return {"ok": True}
 
 
 @api.post("/api/stream")
 async def stream(body: StreamIn):
     logger.info("stream requested: url=%r", body.url)
-    try:
-        resolved = await resolve_stream(body.url, body.quality)
-        if resolved["mode"] == "relay":
-            token = register_relay(resolved)
-            playback_url = relay_playback_url(token)
-        else:
-            playback_url = resolved["url"]
-        await kodi.play_stream(playback_url)
-        return {
-            "ok": True,
-            "title": resolved["title"],
-            "source": resolved["source"],
-            "quality": resolved["quality"],
-        }
-    except StreamResolutionError as e:
-        logger.warning("stream resolution failed for url=%r: %s", body.url, e)
-        raise HTTPException(400, str(e))
-    except Exception as e:
-        logger.error("kodi play_stream failed for url=%r: %s", body.url, e)
-        raise HTTPException(502, f"kodi: {e}")
+    video = await tv.stream(body.url, body.quality)
+    return {"ok": True, "title": video.title, "source": video.source, "quality": video.quality or "source"}
 
 
 @app.get("/api/stream/relay/{token}", dependencies=[Depends(loopback_only)])
 async def stream_relay(token: str):
-    async def content():
-        try:
-            async for chunk in relay_stream(token):
-                yield chunk
-        except StreamRelayError as e:
-            logger.warning("stream relay failed: %s", e)
-
-    return StreamingResponse(content(), media_type="video/x-matroska")
+    if (relay := relays.get(token)) is None:
+        raise HTTPException(404, "That stream is over")
+    return StreamingResponse(relay.read(), media_type="video/x-matroska")
 
 
 @app.head("/api/stream/relay/{token}", dependencies=[Depends(loopback_only)])
@@ -861,122 +893,111 @@ async def stream_relay_head(token: str):
     return Response(media_type="video/x-matroska")
 
 
+@api.get("/api/events", response_class=EventSourceResponse)
+async def follow() -> AsyncIterator[ServerSentEvent]:
+    """The player, the downloads and the catalog's revision: each at once, and again whenever it changes."""
+    async for name in events.listen():
+        if name == "player":
+            data = tv.state()
+        elif name == "catalog":
+            data = {"revision": events.revision}
+        else:
+            try:
+                data = await list_downloads()
+            except Exception:
+                continue  # aria2 is away
+        yield ServerSentEvent(event=name, data=data)
+
+
 @api.get("/api/player")
 async def player():
-    try:
-        playing = await kodi.now_playing()
-    except Exception as e:
-        logger.error("kodi now_playing failed: %s", e)
-        raise HTTPException(502, f"kodi: {e}")
-    return playing | {"people": tv_progress.watching(playing.get("file"))}
+    return tv.state()
 
 
 @api.post("/api/player/people")
 async def player_people(body: PeopleIn, person: Person):
     """Who is watching the TV from now on."""
-    if not tv_progress.change(viewers(body.people, person)):
-        raise HTTPException(409, "Nothing is playing.")
+    await tv.watch(viewers(body.people, person))
+    return {"ok": True}
+
+
+@api.post("/api/player/last")
+async def player_last(body: LastIn):
+    """Whether the TV stops after this file."""
+    await tv.stop_after_this(body.last)
+    return {"ok": True}
+
+
+@api.post("/api/player/paused")
+async def paused(body: PausedIn):
+    await tv.pause(body.paused)
     return {"ok": True}
 
 
 @api.post("/api/player/playpause")
 async def pp():
-    try:
-        await kodi.play_pause()
-    except Exception as e:
-        raise HTTPException(502, f"kodi: {e}")
+    await tv.pause(tv.state().get("speed") != 0)
     return {"ok": True}
 
 
 @api.post("/api/player/stop")
 async def stop():
-    try:
-        await kodi.stop()
-    except Exception as e:
-        raise HTTPException(502, f"kodi: {e}")
+    """Also calls off what is on its way to the TV."""
+    await tv.stop()
     return {"ok": True}
 
 
 @api.post("/api/player/seek")
 async def seek(body: SeekIn):
-    try:
-        await kodi.seek(body.percentage)
-    except Exception as e:
-        raise HTTPException(502, f"kodi: {e}")
+    await tv.seek(body.percentage)
     return {"ok": True}
 
 
 @api.post("/api/player/skip")
 async def skip(body: SkipIn):
-    try:
-        await kodi.skip(body.seconds)
-    except Exception as e:
-        raise HTTPException(502, f"kodi: {e}")
+    await tv.skip(body.seconds)
     return {"ok": True}
 
 
 @api.post("/api/player/audio")
 async def audio(body: IndexIn):
-    try:
-        await kodi.set_audio(body.index)
-    except Exception as e:
-        raise HTTPException(502, f"kodi: {e}")
+    await tv.audio(body.index)
     return {"ok": True}
 
 
 @api.post("/api/player/video")
 async def video(body: IndexIn):
-    try:
-        await kodi.set_video(body.index)
-    except Exception as e:
-        raise HTTPException(502, f"kodi: {e}")
+    await tv.picture(body.index)
     return {"ok": True}
 
 
 @api.post("/api/player/subtitle")
 async def subtitle(body: SubIn):
-    try:
-        await kodi.set_subtitle(body.value)
-    except Exception as e:
-        raise HTTPException(502, f"kodi: {e}")
+    await tv.subtitle(body.value)
     return {"ok": True}
 
 
 @api.post("/api/player/volume")
 async def volume(body: VolIn):
-    try:
-        await kodi.set_volume(body.level)
-    except Exception as e:
-        raise HTTPException(502, f"kodi: {e}")
+    await tv.volume(body.level)
     return {"ok": True}
 
 
 @api.post("/api/player/mute")
 async def mute(body: MuteIn):
-    try:
-        await kodi.set_mute(body.muted)
-    except Exception as e:
-        raise HTTPException(502, f"kodi: {e}")
+    await tv.mute(body.muted)
     return {"ok": True}
 
 
 @api.post("/api/player/subtitle-delay")
 async def subtitle_delay(body: DelayIn):
-    try:
-        action = "subtitledelayminus" if body.direction == "minus" else "subtitledelayplus"
-        await kodi.exec_action(action)
-    except Exception as e:
-        raise HTTPException(502, f"kodi: {e}")
+    await tv.delay(f"subtitledelay{body.direction}", body.steps)
     return {"ok": True}
 
 
 @api.post("/api/player/audio-delay")
 async def audio_delay(body: DelayIn):
-    try:
-        action = "audiodelayminus" if body.direction == "minus" else "audiodelayplus"
-        await kodi.exec_action(action)
-    except Exception as e:
-        raise HTTPException(502, f"kodi: {e}")
+    await tv.delay(f"audiodelay{body.direction}", body.steps)
     return {"ok": True}
 
 

@@ -38,79 +38,6 @@ def mask_credential(val):
         return "***"
     return val[:2] + "*" * (len(val) - 4) + val[-2:]
 
-def _read_head(path, max_bytes=150_000):
-    """Read the start of a file. Kodi truncates kodi.log on each launch, so the
-    head is always the current session's startup output."""
-    try:
-        with open(path, "rb") as f:
-            return f.read(max_bytes).decode("utf-8", errors="replace")
-    except Exception:
-        return ""
-
-def _read_tail(path, max_bytes=64_000):
-    try:
-        size = path.stat().st_size
-        with open(path, "rb") as f:
-            if size > max_bytes:
-                f.seek(size - max_bytes)
-            return f.read().decode("utf-8", errors="replace")
-    except Exception:
-        return ""
-
-def analyze_kodi_video_output():
-    """Detect the 'Kodi started with no display attached and is rendering to an
-    off-screen surface' failure mode.
-
-    This is invisible to the JSON-RPC checks: when Kodi's DRM modeset fails it
-    still answers JSONRPC.Ping and reports volume normally, so the TV shows only
-    the console/error text while every RPC check passes. The only reliable
-    signals are the kernel's DRM connector state and Kodi's own startup log.
-    """
-    result = {
-        "connected": [],        # [(connector, preferred_mode)]
-        "drm_init_failed": False,
-        "gui_display": None,    # "3840x2160 @ 30.000000 Hz", or "" when off-screen
-        "egl_fence_errors": False,
-        "log_found": False,
-    }
-
-    # Live kernel view of physical outputs.
-    for conn in sorted(Path("/sys/class/drm").glob("card*-*")):
-        try:
-            if (conn / "status").read_text().strip() != "connected":
-                continue
-        except Exception:
-            continue
-        mode = ""
-        try:
-            modes = (conn / "modes").read_text().splitlines()
-            if modes:
-                mode = modes[0].strip()
-        except Exception:
-            pass
-        # card1-DP-2 -> DP-2
-        result["connected"].append((conn.name.split("-", 1)[-1], mode))
-
-    # Kodi's own report of whether it grabbed a real CRTC at startup.
-    log_path = Path.home() / ".kodi" / "temp" / "kodi.log"
-    head = _read_head(log_path)
-    if head:
-        result["log_found"] = True
-        if ("failed to initialize Atomic DRM" in head
-                and "failed to initialize Legacy DRM" in head):
-            result["drm_init_failed"] = True
-        # "GUI format 3840x2160, Display 3840x2160 @ 30.0 Hz"  (healthy)
-        # "GUI format 1280x720, Display "                      (off-screen)
-        for line in head.splitlines():
-            if "GUI format" in line and ", Display" in line:
-                result["gui_display"] = line.split(", Display", 1)[1].strip()
-                break
-        # Repeating runtime symptom of flipping to a dead surface.
-        if "failed to duplicate EGL fence fd" in _read_tail(log_path):
-            result["egl_fence_errors"] = True
-
-    return result
-
 async def check_systemd_service(service_name):
     # Check if enabled
     enabled_proc = subprocess.run(
@@ -162,9 +89,6 @@ async def main():
     print(f"  {BOLD}Configured variables:{RESET}")
     print(f"    - ARIA2_RPC_URL: {config.ARIA2_RPC_URL}")
     print(f"    - ARIA2_TOKEN:   {mask_credential(config.ARIA2_TOKEN)}")
-    print(f"    - KODI_RPC_URL:  {config.KODI_RPC_URL}")
-    print(f"    - KODI_USER:     {config.KODI_USER}")
-    print(f"    - KODI_PASS:     {mask_credential(config.KODI_PASS)}")
     print(f"    - DOWNLOAD_DIR:  {config.DOWNLOAD_DIR}")
     print(f"    - CONSOLE_PORT:  {config.CONSOLE_PORT}")
 
@@ -181,7 +105,7 @@ async def main():
     print_status(INFO_SYM, "Python version", sys.version.split()[0])
     
     # Check critical installed packages
-    required_packages = ["fastapi", "uvicorn", "httpx", "dotenv", "psutil"]
+    required_packages = ["fastapi", "uvicorn", "httpx", "dotenv"]
     for pkg in required_packages:
         try:
             if pkg == "dotenv":
@@ -191,6 +115,14 @@ async def main():
             print_status(OK_SYM, f"Package '{pkg}' is installed")
         except ImportError:
             print_status(FAIL_SYM, f"Package '{pkg}' is missing", "Run `uv sync --project backend`")
+            errors_count += 1
+
+    # What the catalog, the web streams and yt-dlp call by name
+    for program in ("ffprobe", "ffmpeg", "node"):
+        if found := shutil.which(program):
+            print_status(OK_SYM, f"{program} found", found)
+        else:
+            print_status(FAIL_SYM, f"{program} is missing", "Run `sudo apt install ffmpeg nodejs`")
             errors_count += 1
 
     # 3. SYSTEMD SERVICES CHECK
@@ -255,24 +187,19 @@ async def main():
         errors_count += 1
 
     # 5.2 Kodi JSON-RPC Connection Check
-    from kodi_client import Kodi
-    kodi = Kodi()
     try:
-        ping_res = await kodi._call("JSONRPC.Ping")
-        if ping_res == "pong":
-            # Get Kodi application properties
-            app_props = await kodi._call("Application.GetProperties", {"properties": ["volume", "muted"]})
-            vol = app_props.get("volume", 0)
-            muted = app_props.get("muted", False)
-            muted_str = " (muted)" if muted else ""
-            print_status(OK_SYM, "Kodi connection successful", f"Ping response: {ping_res}, Volume: {vol}%{muted_str}")
+        reader, writer = await asyncio.wait_for(asyncio.open_connection("127.0.0.1", 9090), 3)
+        writer.write(b'{"jsonrpc": "2.0", "id": 1, "method": "JSONRPC.Ping"}')
+        answer = await asyncio.wait_for(reader.read(4096), 3)
+        writer.close()
+        if b'"pong"' in answer:
+            print_status(OK_SYM, "Kodi connection successful", "127.0.0.1:9090")
         else:
-            print_status(WARN_SYM, "Kodi connection returned unexpected response", str(ping_res))
+            print_status(WARN_SYM, "Kodi connection returned unexpected response", str(answer))
             warnings_count += 1
-    except Exception as e:
-        print_status(FAIL_SYM, "Kodi connection failed", f"URL: {config.KODI_RPC_URL}. Error: {str(e)}")
-        print(f"      {BOLD}{YELLOW}Tip:{RESET} Make sure Kodi is running on the media box, 'Allow remote control via HTTP' is enabled,")
-        print("           and Port/Username/Password in Kodi settings match your .env.")
+    except (OSError, TimeoutError) as e:
+        print_status(FAIL_SYM, "Kodi connection failed", f"127.0.0.1:9090. Error: {str(e)}")
+        print(f"      {BOLD}{YELLOW}Tip:{RESET} Make sure Kodi is running and services.esenabled is on in its settings.")
         errors_count += 1
 
     # 5.3 Local API Server Check
@@ -371,49 +298,7 @@ async def main():
     except Exception as e:
         print_status(WARN_SYM, "Could not inspect Kodi audio path", str(e))
 
-    # 7. DISPLAY / KODI VIDEO OUTPUT
-    # The RPC checks above can all pass while the TV shows nothing: if Kodi's
-    # DRM modeset failed at startup (e.g. it launched before the HDMI/DP dongle
-    # was connected) it renders to an off-screen surface but still answers
-    # JSON-RPC. Catch that here from the kernel + Kodi log instead of RPC.
-    print_section("Display & Kodi Video Output")
-    video = analyze_kodi_video_output()
-
-    if video["connected"]:
-        for name, mode in video["connected"]:
-            mode_str = f" ({mode})" if mode else ""
-            print_status(OK_SYM, f"Display connected: {name}{mode_str}")
-    else:
-        print_status(WARN_SYM, "No display detected",
-                     "No DRM connector reports 'connected' (TV off or dongle unplugged)")
-        warnings_count += 1
-
-    if not video["log_found"]:
-        print_status(WARN_SYM, "Kodi log not found",
-                     "~/.kodi/temp/kodi.log missing; cannot verify video output")
-        warnings_count += 1
-    else:
-        off_screen = video["drm_init_failed"] or video["gui_display"] == ""
-        if off_screen:
-            detail = ("Kodi's DRM modeset failed at startup, so it is rendering "
-                      "off-screen (RPC still works, but the TV shows nothing). "
-                      "This usually means Kodi launched before the display was "
-                      "connected.")
-            if video["egl_fence_errors"]:
-                detail += " (log is spamming 'failed to duplicate EGL fence fd')"
-            print_status(FAIL_SYM, "Kodi has no video output", detail)
-            if video["connected"]:
-                print(f"      {BOLD}{YELLOW}Fix:{RESET} Display is connected now — "
-                      "restart Kodi to do a clean modeset: `systemctl --user restart interlace-kodi-desktop`")
-            else:
-                print(f"      {BOLD}{YELLOW}Fix:{RESET} Connect the TV/dongle first, "
-                      "then: `systemctl --user restart interlace-kodi-desktop`")
-            errors_count += 1
-        else:
-            disp = video["gui_display"] or "active"
-            print_status(OK_SYM, "Kodi video output active", disp)
-
-    # 8. SUMMARY
+    # 7. SUMMARY
     print("\n==================================================")
     if errors_count == 0 and warnings_count == 0:
         print(f" {BOLD}{GREEN}ALL SYSTEM DIAGNOSTICS CLEAR! Interlace is healthy.{RESET}")
