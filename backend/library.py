@@ -185,12 +185,7 @@ def _queue_probe(path: Path, size: int, mtime_ns: int) -> None:
             mtime_ns,
             data_dir,
             media.probe,
-            {
-                "ffprobe_path": config.FFPROBE_PATH,
-                "ffmpeg_path": config.FFMPEG_PATH,
-                "runtime_dir": config.FFMPEG_RUNTIME_DIR,
-                "timeout": config.MEDIA_PROBE_TIMEOUT,
-            },
+            {"timeout": config.MEDIA_PROBE_TIMEOUT},
         )
 
 

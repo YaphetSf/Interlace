@@ -2,9 +2,7 @@
 
 import json
 import math
-import os
 import re
-import shutil
 import subprocess
 from pathlib import Path
 
@@ -107,23 +105,11 @@ def parse(data: dict) -> dict | None:
     }
 
 
-def probe(path: Path, *, ffprobe_path: str, ffmpeg_path: str, runtime_dir: Path, timeout: float) -> dict | None:
-    candidates = [ffprobe_path] if ffprobe_path else []
-    if ffmpeg_path and (ffmpeg := shutil.which(ffmpeg_path)):
-        candidates.append(str(Path(ffmpeg).with_name("ffprobe")))
-    candidates.extend((str(runtime_dir / "usr/bin/ffprobe"), "ffprobe"))
-    executable = next((found for candidate in candidates if (found := shutil.which(candidate))), None)
-    if executable is None:
-        return None
-    env = os.environ.copy()
-    if Path(executable).resolve().is_relative_to(runtime_dir.resolve()):
-        directories = sorted({str(library.parent) for library in runtime_dir.rglob("libavdevice.so*")})
-        if directories:
-            env["LD_LIBRARY_PATH"] = os.pathsep.join([*directories, *filter(None, [env.get("LD_LIBRARY_PATH")])])
+def probe(path: Path, timeout: float) -> dict | None:
     # A few initial packets expose frame HDR10+ side data as well as stream-level DV metadata.
     result = subprocess.run(
         [
-            executable,
+            "ffprobe",
             "-v",
             "error",
             "-print_format",
@@ -142,6 +128,5 @@ def probe(path: Path, *, ffprobe_path: str, ffmpeg_path: str, runtime_dir: Path,
         capture_output=True,
         check=True,
         timeout=timeout,
-        env=env,
     )
     return parse(json.loads(result.stdout))

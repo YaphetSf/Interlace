@@ -13,7 +13,6 @@ TMDB_TOKEN = os.getenv("TMDB_TOKEN", "")
 TMDB_LANGUAGE = os.getenv("TMDB_LANGUAGE", "en-US")
 UPLOAD_TMP_DIR = Path(os.getenv("UPLOAD_TMP_DIR", str(DOWNLOAD_DIR / ".interlace-tmp")))
 THUMBNAIL_CACHE_DIR = Path(os.getenv("THUMBNAIL_CACHE_DIR", str(DOWNLOAD_DIR / ".thumbnails")))
-CONSOLE_HOST = os.getenv("CONSOLE_HOST", "0.0.0.0")
 CONSOLE_PORT = int(os.getenv("CONSOLE_PORT", "8000"))
 INTERLACE_VERSION = os.getenv("INTERLACE_VERSION", "0.1.0-dev")
 INCANDENZA_DEVICES = Path(os.getenv("INCANDENZA_DEVICES", "~/.config/incandenza/devices.toml")).expanduser()
@@ -22,11 +21,6 @@ YT_DLP_PATH = os.getenv("YT_DLP_PATH", "")
 STREAM_RESOLVE_TIMEOUT = 20
 STREAM_COOKIES_FILE = os.getenv("STREAM_COOKIES_FILE", "")
 STREAM_IMPERSONATE = os.getenv("STREAM_IMPERSONATE", "chrome")
-FFMPEG_PATH = os.getenv("FFMPEG_PATH", "")
-FFMPEG_RUNTIME_DIR = Path(
-    os.getenv("FFMPEG_RUNTIME_DIR", str(Path(__file__).resolve().parent / ".runtime" / "ffmpeg"))
-)
-FFPROBE_PATH = os.getenv("FFPROBE_PATH", "")
 MEDIA_PROBE_TIMEOUT = 20
 MEDIA_PROBE_CONCURRENCY = 2
 STREAM_RELAY_BASE_URL = os.getenv("STREAM_RELAY_BASE_URL", "http://127.0.0.1:8000")

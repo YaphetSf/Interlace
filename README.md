@@ -142,8 +142,6 @@ curl -H "Authorization: Bearer $INCANDENZA_KEY" http://<lan-ip>:8000/api/status
 | `TMDB_LANGUAGE` | TMDB metadata language (default `en-US`) |
 | `YT_DLP_PATH` | optional yt-dlp executable override; defaults to the installed Python module |
 | `STREAM_COOKIES_FILE` | optional Netscape cookies file for authenticated sites |
-| `FFMPEG_PATH` | optional ffmpeg override; defaults to the bundled binary |
-| `FFMPEG_RUNTIME_DIR` | local no-root ffmpeg runtime directory |
 | `STREAM_RELAY_BASE_URL` | loopback URL Kodi uses to reach Interlace's local stream relay (default `http://127.0.0.1:8000`) |
 | `STREAM_RELAY_INITIAL_BUFFER` | seconds of initial high-quality stream buffer |
 | `STREAM_RELAY_READ_RATE` | relay input speed multiplier; values above 1 let the buffer recover after network stalls |

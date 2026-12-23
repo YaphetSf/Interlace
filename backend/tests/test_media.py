@@ -134,14 +134,7 @@ def test_unknown_duration_falls_back_to_video(duration):
     assert media.parse({"streams": []}) is None
 
 
-def test_runtime_probe_sets_library_path_and_timeout(monkeypatch, tmp_path):
-    runtime = tmp_path / "runtime"
-    executable = runtime / "usr/bin/ffprobe"
-    lib = runtime / "usr/lib/aarch64-linux-gnu/libavdevice.so.62"
-    lib.parent.mkdir(parents=True)
-    lib.touch()
-    monkeypatch.setenv("LD_LIBRARY_PATH", "/existing/lib")
-    monkeypatch.setattr("media.shutil.which", lambda name: str(executable) if name == str(executable) else None)
+def test_probe_reads_a_few_packets_within_its_time(monkeypatch, tmp_path):
     calls = []
 
     def run(command, **kwargs):
@@ -150,45 +143,12 @@ def test_runtime_probe_sets_library_path_and_timeout(monkeypatch, tmp_path):
 
     monkeypatch.setattr("media.subprocess.run", run)
     path = tmp_path / "movie.mkv"
-    result = media.probe(path, ffprobe_path="", ffmpeg_path="", runtime_dir=runtime, timeout=20)
-    assert result["video"]["hdr"] == "hlg"
+    assert media.probe(path, 20)["video"]["hdr"] == "hlg"
     command, options = calls[0]
-    assert command[0] == str(executable)
-    assert command[-2:] == ["-i", str(path)]
+    assert command[0] == "ffprobe" and command[-2:] == ["-i", str(path)]
     assert "-show_frames" in command and command[command.index("-read_intervals") + 1] == "%+#32"
-    assert options["env"]["LD_LIBRARY_PATH"] == f"{lib.parent}:/existing/lib"
     assert options["timeout"] == 20 and options["check"] is True
     assert options["stdin"] == subprocess.DEVNULL
-
-
-@pytest.mark.parametrize("explicit", [True, False])
-def test_probe_uses_configured_binary_or_ffmpeg_sibling(monkeypatch, tmp_path, explicit):
-    executable = tmp_path / "bin/ffprobe"
-    ffmpeg = tmp_path / "bin/ffmpeg"
-    monkeypatch.setattr("media.shutil.which", lambda name: name if name in (str(executable), str(ffmpeg)) else None)
-
-    def run(command, **kwargs):
-        assert command[0] == str(executable)
-        return SimpleNamespace(stdout=json.dumps(sample()).encode())
-
-    monkeypatch.setattr("media.subprocess.run", run)
-    assert (
-        media.probe(
-            tmp_path / "movie.mkv",
-            ffprobe_path=str(executable) if explicit else "",
-            ffmpeg_path=str(ffmpeg),
-            runtime_dir=tmp_path / "other",
-            timeout=10,
-        )
-        is not None
-    )
-
-
-def test_missing_probe_is_unavailable(monkeypatch, tmp_path):
-    monkeypatch.setattr("media.shutil.which", lambda name: None)
-    assert (
-        media.probe(tmp_path / "movie.mkv", ffprobe_path="", ffmpeg_path="", runtime_dir=tmp_path, timeout=10) is None
-    )
 
 
 @pytest.mark.parametrize("response", [None, [], "invalid"])
