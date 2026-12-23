@@ -4,113 +4,6 @@ public struct OperationResponse: Codable, Equatable, Sendable {
     public let ok: Bool
 }
 
-public struct VersionResponse: Codable, Equatable, Sendable {
-    public let service: String
-    public let version: String
-}
-
-public struct AuthStatus: Codable, Equatable, Sendable {
-    public let required: Bool
-    public let pairing: Bool
-    public let scheme: String
-}
-
-public struct StatusResponse: Codable, Equatable, Sendable {
-    public struct API: Codable, Equatable, Sendable {
-        public let basePath: String
-        public let requestBaseUrl: String
-    }
-
-    public struct Server: Codable, Equatable, Sendable {
-        public let downloadDirConfigured: Bool
-        public let downloadDirExists: Bool
-    }
-
-    public let ok: Bool
-    public let service: String
-    public let version: String
-    public let api: API
-    public let server: Server
-    public let auth: AuthStatus
-}
-
-public struct CapabilitiesResponse: Codable, Equatable, Sendable {
-    public struct API: Codable, Equatable, Sendable {
-        public let basePath: String
-    }
-
-    public struct Features: Codable, Equatable, Sendable {
-        public struct Downloads: Codable, Equatable, Sendable {
-            public let addUri: Bool
-            public let addTorrent: Bool
-            public let uploadFile: Bool
-            public let pauseResumeRemove: Bool
-        }
-
-        public struct Library: Codable, Equatable, Sendable {
-            public let scanDownloadDir: Bool
-            public let playLocalFile: Bool
-        }
-
-        public struct Catalog: Codable, Equatable, Sendable {
-            public let titles: Bool
-            public let art: Bool
-            public let progress: Bool
-            public let fileStreaming: Bool
-        }
-
-        public struct Playback: Codable, Equatable, Sendable {
-            public let streamUrl: Bool
-            public let websiteUrlResolution: Bool
-            /// Qualities this client can request; newer ones are left out.
-            public let streamQualities: [StreamQuality]
-            public let playPauseStop: Bool
-            public let seek: Bool
-            public let volume: Bool
-            public let mute: Bool
-            public let audioStreams: Bool
-            public let videoStreams: Bool
-            public let subtitles: Bool
-            public let audioDelay: Bool
-            public let subtitleDelay: Bool
-
-            public init(from decoder: any Decoder) throws {
-                let values = try decoder.container(keyedBy: CodingKeys.self)
-                streamUrl = try values.decode(Bool.self, forKey: .streamUrl)
-                websiteUrlResolution = try values.decode(Bool.self, forKey: .websiteUrlResolution)
-                streamQualities = try values.decodeLossy([StreamQuality].self, forKey: .streamQualities)
-                playPauseStop = try values.decode(Bool.self, forKey: .playPauseStop)
-                seek = try values.decode(Bool.self, forKey: .seek)
-                volume = try values.decode(Bool.self, forKey: .volume)
-                mute = try values.decode(Bool.self, forKey: .mute)
-                audioStreams = try values.decode(Bool.self, forKey: .audioStreams)
-                videoStreams = try values.decode(Bool.self, forKey: .videoStreams)
-                subtitles = try values.decode(Bool.self, forKey: .subtitles)
-                audioDelay = try values.decode(Bool.self, forKey: .audioDelay)
-                subtitleDelay = try values.decode(Bool.self, forKey: .subtitleDelay)
-            }
-        }
-
-        public struct Discovery: Codable, Equatable, Sendable {
-            public let bonjour: Bool
-            public let manualBaseUrl: Bool
-        }
-
-        public let downloads: Downloads
-        public let library: Library
-        public let catalog: Catalog
-        public let playback: Playback
-        public let discovery: Discovery
-    }
-
-    public let service: String
-    public let api: API
-    public let auth: String
-    public let lan: Bool
-    public let connectionModes: [String]
-    public let features: Features
-}
-
 public struct DownloadResponse: Codable, Equatable, Sendable {
     public let gid: String
 }
@@ -152,40 +45,6 @@ public enum DownloadStatus: String, Codable, Equatable, Sendable {
     public init(from decoder: any Decoder) throws {
         self = Self(rawValue: try decoder.singleValueContainer().decode(String.self)) ?? .other
     }
-}
-
-public struct LibraryResponse: Codable, Equatable, Sendable {
-    public let items: [LibraryItem]
-    public let disk: DiskInfo
-}
-
-public enum LibraryItemType: String, Codable, Sendable {
-    case file, directory
-    /// A type newer than this client.
-    case other
-
-    public init(from decoder: any Decoder) throws {
-        self = Self(rawValue: try decoder.singleValueContainer().decode(String.self)) ?? .other
-    }
-}
-
-public struct LibraryItem: Codable, Equatable, Identifiable, Sendable {
-    public let name: String
-    public let type: LibraryItemType
-    public let path: String
-    public let rel: String
-    public let size: Int64?
-    public let thumbnail: String?
-
-    public var id: String { path }
-    public var isDirectory: Bool { type == .directory }
-}
-
-public struct DiskInfo: Codable, Equatable, Sendable {
-    public let total: Int64
-    public let used: Int64
-    public let free: Int64
-    public let percent: Double
 }
 
 /// A title this client cannot decode is left out rather than failing the whole catalog.
@@ -453,11 +312,6 @@ public enum ArtKind: Equatable, Sendable {
     case still(season: Int, episode: Int)
 }
 
-public struct UploadResponse: Codable, Equatable, Sendable {
-    public let ok: Bool
-    public let filename: String
-}
-
 public struct SubtitleUploadResponse: Codable, Equatable, Sendable {
     public let ok: Bool
     public let filename: String
@@ -466,35 +320,6 @@ public struct SubtitleUploadResponse: Codable, Equatable, Sendable {
     public let label: String
     /// Whether the TV shows it.
     public let activated: Bool
-}
-
-public struct SystemInfo: Codable, Equatable, Sendable {
-    public struct CPU: Codable, Equatable, Sendable {
-        public let percent: Double
-        public let temp: Double?
-    }
-
-    public struct Memory: Codable, Equatable, Sendable {
-        public let total: Int64
-        public let used: Int64
-        public let free: Int64
-        public let percent: Double
-    }
-
-    public struct Network: Codable, Equatable, Sendable {
-        public let downloadSpeed: Int64
-        public let uploadSpeed: Int64
-
-        enum CodingKeys: String, CodingKey {
-            case downloadSpeed = "download_speed"
-            case uploadSpeed = "upload_speed"
-        }
-    }
-
-    public let cpu: CPU
-    public let memory: Memory
-    public let network: Network
-    public let uptime: Int
 }
 
 /// What `InterlaceClient.events()` tells.

@@ -3,7 +3,7 @@ import PackageDescription
 
 let package = Package(
     name: "InterlaceClient",
-    platforms: [.iOS("27.0"), .macOS("26.0"), .watchOS("27.0")],
+    platforms: [.iOS("27.0"), .macOS("26.0")],
     products: [
         .library(name: "InterlaceClient", targets: ["InterlaceClient"]),
     ],

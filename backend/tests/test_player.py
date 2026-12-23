@@ -58,13 +58,6 @@ def test_what_each_asks_of_the_tv(client, asked, route, body, command):
     assert asked.calls == [command]
 
 
-def test_the_toggle_until_the_phones_do_without_it(client, asked, monkeypatch):
-    for speed in (1, 0):
-        monkeypatch.setattr(api.tv, "state", lambda speed=speed: {"active": True, "speed": speed})
-        assert client.post("/api/player/playpause").json() == {"ok": True}
-    assert asked.calls == [("pause", True), ("pause", False)]
-
-
 @pytest.mark.parametrize(
     ("route", "body"),
     [
@@ -138,7 +131,7 @@ def test_what_is_deleted_leaves_the_tv_first(client, asked, mock_download_dir, m
     # One that is no title touches nothing.
     assert client.request("DELETE", "/api/catalog/title", json={"id": ""}).status_code == 404
     assert client.request("DELETE", "/api/catalog/title", json={"id": "Movies"}).status_code == 200
-    assert client.request("DELETE", "/api/library", json={"path": str(mock_download_dir / "tv.mp4")}).status_code == 200
+    assert client.request("DELETE", "/api/catalog/file", json={"path": str(mock_download_dir / "tv.mp4")}).status_code == 200
     root = mock_download_dir.resolve()
     assert left == [root / "Movies", root / "tv.mp4"] and not any(path.exists() for path in left)
 

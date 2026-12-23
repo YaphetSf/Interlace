@@ -68,8 +68,8 @@ def test_file_serves_subtitles(client, mock_download_dir, suffix, media_type):
     assert response.headers["content-type"].split(";")[0] == media_type
 
 
-@pytest.mark.parametrize("route", ["subtitle", "thumbnail", "library", "delete", "file"])
-def test_existing_routes_reject_symlink_escapes(client, mock_download_dir, tmp_path, route):
+@pytest.mark.parametrize("route", ["subtitle", "delete", "file"])
+def test_no_route_follows_a_link_out_of_the_folder(client, mock_download_dir, tmp_path, route):
     outside = tmp_path.parent / f"{tmp_path.name}-outside"
     outside.mkdir()
     (outside / "video.mkv").write_bytes(b"outside")
@@ -78,19 +78,16 @@ def test_existing_routes_reject_symlink_escapes(client, mock_download_dir, tmp_p
     path = str(link / "video.mkv")
     if route == "subtitle":
         response = client.post("/api/upload/subtitle", data={"video_path": path}, files={"file": ("sub.srt", b"sub")})
-    elif route == "library":
-        response = client.get("/api/library", params={"path": "escape"})
     elif route == "delete":
-        response = client.request("DELETE", "/api/library", json={"path": path})
+        response = client.request("DELETE", "/api/catalog/file", json={"path": path})
     else:
-        response = client.get(f"/api/{route}", params={"path": path})
+        response = client.get("/api/file", params={"path": path})
     assert response.status_code == 403
     assert response.json() == {"detail": "Access denied: Path outside download directory."}
     assert (outside / "video.mkv").exists()
 
 
-def test_root_can_be_listed_but_not_served_or_deleted(client, mock_download_dir):
-    assert client.get("/api/library", params={"path": "."}).status_code == 200
-    assert client.get("/api/file", params={"path": str(mock_download_dir)}).status_code == 403
-    assert client.get("/api/thumbnail", params={"path": str(mock_download_dir)}).status_code == 403
-    assert client.request("DELETE", "/api/library", json={"path": str(mock_download_dir)}).status_code == 403
+def test_the_folder_itself_is_neither_served_nor_deleted(client, mock_download_dir):
+    root = str(mock_download_dir)
+    assert client.get("/api/file", params={"path": root}).status_code == 403
+    assert client.request("DELETE", "/api/catalog/file", json={"path": root}).status_code == 403

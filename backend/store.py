@@ -71,9 +71,6 @@ def _prepare(path: Path) -> None:
     with closing(sqlite3.connect(path, timeout=10)) as connection, connection:
         for statement in _SCHEMA:
             connection.execute(statement)
-        # Can go once the media box's own database has the column.
-        if "fetched" not in {column[1] for column in connection.execute("PRAGMA table_info(seasons)")}:
-            connection.execute("ALTER TABLE seasons ADD COLUMN fetched REAL")
 
 
 @contextmanager

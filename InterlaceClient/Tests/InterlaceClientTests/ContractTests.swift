@@ -6,20 +6,12 @@ import Testing
     let transport = RecordingTransport()
     let client = InterlaceClient(transport: transport)
     _ = try await client.health()
-    _ = try await client.version()
-    _ = try await client.capabilities()
-    _ = try await client.status()
-    _ = try await client.systemStats()
     _ = try await client.downloads()
     try await client.addDownload(uri: "magnet:?xt=urn:btih:abc&dn=Example")
     try await client.pauseDownload(gid: "0123456789abcdef")
     try await client.resumeDownload(gid: "0123456789abcdef")
     try await client.removeDownload(gid: "0123456789abcdef")
-    _ = try await client.library()
-    _ = try await client.library(path: "Series/Season 1 & extras")
     let catalog = try decodeFixture("catalog", as: CatalogResponse.self)
-    #expect(try await client.deleteLibraryItem(path: "/downloads/Series/Episode.mkv") == catalog)
-    #expect(try await client.thumbnail(path: "/downloads/Film & Cut.mkv") == Data([0xFF, 0xD8, 0xFF, 0xD9]))
     #expect(try await client.frame(path: "/downloads/Film & Cut.mkv", at: 754.2) == Data([0xFF, 0xD8, 0xFF, 0xD9]))
     #expect(try await client.strip(path: "/downloads/Film & Cut.mkv") == Data([0xFF, 0xD8, 0xFF, 0xD9]))
     try await client.play(path: "/downloads/Series/Episode.mkv")
@@ -29,7 +21,6 @@ import Testing
     try await client.stream(url: "https://example.test/watch?v=1")
     _ = try await client.player()
     try await client.setPeople(["ding"])
-    try await client.playPause()
     try await client.setPaused(true)
     try await client.stopAfterThis(true)
     try await client.stop()
@@ -88,19 +79,11 @@ import Testing
     }
     let expected: [Expected] = [
         .init(method: .get, path: "/api/health"),
-        .init(method: .get, path: "/api/version"),
-        .init(method: .get, path: "/api/capabilities"),
-        .init(method: .get, path: "/api/status"),
-        .init(method: .get, path: "/api/system"),
         .init(method: .get, path: "/api/downloads"),
         .init(method: .post, path: "/api/downloads", json: #"{"uri":"magnet:?xt=urn:btih:abc&dn=Example"}"#),
         .init(method: .post, path: "/api/downloads/0123456789abcdef/pause"),
         .init(method: .post, path: "/api/downloads/0123456789abcdef/resume"),
         .init(method: .delete, path: "/api/downloads/0123456789abcdef"),
-        .init(method: .get, path: "/api/library"),
-        .init(method: .get, path: "/api/library", query: [.init(name: "path", value: "Series/Season 1 & extras")]),
-        .init(method: .delete, path: "/api/library", json: #"{"path":"/downloads/Series/Episode.mkv"}"#),
-        .init(method: .get, path: "/api/thumbnail", query: [.init(name: "path", value: "/downloads/Film & Cut.mkv")]),
         .init(method: .get, path: "/api/frame", query: [.init(name: "path", value: "/downloads/Film & Cut.mkv"), .init(name: "at", value: "754.2")]),
         .init(method: .get, path: "/api/strip", query: [.init(name: "path", value: "/downloads/Film & Cut.mkv")]),
         .init(method: .post, path: "/api/play", json: #"{"path":"/downloads/Series/Episode.mkv","people":[]}"#),
@@ -110,7 +93,6 @@ import Testing
         .init(method: .post, path: "/api/stream", json: #"{"url":"https://example.test/watch?v=1","quality":"1080p"}"#),
         .init(method: .get, path: "/api/player"),
         .init(method: .post, path: "/api/player/people", json: #"{"people":["ding"]}"#),
-        .init(method: .post, path: "/api/player/playpause"),
         .init(method: .post, path: "/api/player/paused", json: #"{"paused":true}"#),
         .init(method: .post, path: "/api/player/last", json: #"{"last":true}"#),
         .init(method: .post, path: "/api/player/stop"),
@@ -173,64 +155,34 @@ import Testing
     }
 }
 
-@Test func torrentAndSubtitleRequestsContainExactMultipartBytes() async throws {
+@Test func torrentAndSubtitleFilesGoUnderTheirOwnName() async throws {
     let transport = RecordingTransport()
     let client = InterlaceClient(transport: transport)
-    let binary = Data([0, 1, 13, 10, 255])
-    try await client.uploadTorrent(fileName: "series.torrent", data: binary)
-    try await client.uploadSubtitle(videoPath: "/downloads/Series/Episode.mkv", fileName: "Episode.srt", data: binary)
-    try await client.uploadSubtitle(fileName: "Playing.srt", data: binary)
-    let requests = await transport.requests
-    #expect(requests.map(\.path) == ["/api/downloads/torrent", "/api/upload/subtitle", "/api/upload/subtitle"])
-    try expectMultipart(requests[0], body: #require(requests[0].body), fileName: "series.torrent", bytes: binary, contentType: "application/x-bittorrent")
-    try expectMultipart(
-        requests[1], body: #require(requests[1].body), fileName: "Episode.srt", bytes: binary,
-        contentType: "text/plain", fields: [("video_path", "/downloads/Series/Episode.mkv")]
-    )
-    try expectMultipart(requests[2], body: #require(requests[2].body), fileName: "Playing.srt", bytes: binary, contentType: "text/plain")
-}
-
-@Test func allThreeFileUploadsUseTheStreamingCapability() async throws {
-    let transport = RecordingTransport()
-    let client = InterlaceClient(transport: transport)
-    let file = URL(fileURLWithPath: "/not-opened-by-the-client/Episode.mkv")
-    try await client.upload(fileURL: file, to: "Series", fileName: "Season 1/Episode.mkv")
+    let bytes = Data([0, 1, 13, 10, 255])
+    let file = FileManager.default.temporaryDirectory.appendingPathComponent("\(UUID().uuidString).srt")
+    try bytes.write(to: file)
+    defer { try? FileManager.default.removeItem(at: file) }
     try await client.uploadTorrent(fileURL: file)
     try await client.uploadSubtitle(videoPath: "/downloads/Series/Episode.mkv", fileURL: file)
-    let uploads = await transport.uploads
-    #expect(uploads.map(\.request.path) == ["/api/upload", "/api/downloads/torrent", "/api/upload/subtitle"])
-    let bytes = Data([0, 1, 255])
-    for upload in uploads {
-        #expect(upload.fileURL == file)
-        #expect(upload.request.body == nil)
+    try await client.uploadSubtitle(fileURL: file)
+    let requests = await transport.requests
+    #expect(requests.map(\.path) == ["/api/downloads/torrent", "/api/upload/subtitle", "/api/upload/subtitle"])
+    try expectMultipart(
+        requests[0], body: #require(requests[0].body), fileName: file.lastPathComponent, bytes: bytes,
+        contentType: "application/x-bittorrent"
+    )
+    try expectMultipart(
+        requests[1], body: #require(requests[1].body), fileName: file.lastPathComponent, bytes: bytes,
+        contentType: "text/plain", fields: [("video_path", "/downloads/Series/Episode.mkv")]
+    )
+    try expectMultipart(requests[2], body: #require(requests[2].body), fileName: file.lastPathComponent, bytes: bytes, contentType: "text/plain")
+    await #expect(throws: CocoaError.self) {
+        try await client.uploadTorrent(fileURL: URL(fileURLWithPath: "/no/such.torrent"))
     }
-    try expectMultipart(
-        uploads[0].request, body: uploads[0].prefix + bytes + uploads[0].suffix,
-        fileName: "Season 1/Episode.mkv", bytes: bytes, contentType: "application/octet-stream", fields: [("path", "Series")]
-    )
-    try expectMultipart(
-        uploads[1].request, body: uploads[1].prefix + bytes + uploads[1].suffix,
-        fileName: "Episode.mkv", bytes: bytes, contentType: "application/x-bittorrent"
-    )
-    try expectMultipart(
-        uploads[2].request, body: uploads[2].prefix + bytes + uploads[2].suffix,
-        fileName: "Episode.mkv", bytes: bytes, contentType: "text/plain", fields: [("video_path", "/downloads/Series/Episode.mkv")]
-    )
-    #expect(await transport.requests.isEmpty)
 }
 
 @Test func downloadIDsAreEncodedAsOnePathComponent() async throws {
     let transport = RecordingTransport()
     try await InterlaceClient(transport: transport).pauseDownload(gid: "a/b?c#d%")
     #expect(await transport.requests.first?.path == "/api/downloads/a%2Fb%3Fc%23d%25/pause")
-}
-
-@Test func uploadToTheLibraryRootSendsAnEmptyPathField() async throws {
-    let transport = RecordingTransport()
-    try await InterlaceClient(transport: transport).upload(fileURL: URL(fileURLWithPath: "/film.mkv"))
-    let upload = try #require(await transport.uploads.first)
-    try expectMultipart(
-        upload.request, body: upload.prefix + upload.suffix, fileName: "film.mkv", bytes: Data(),
-        contentType: "application/octet-stream", fields: [("path", "")]
-    )
 }

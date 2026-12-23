@@ -19,22 +19,6 @@ public struct InterlaceClient: Sendable {
         try await send(InterlaceRequest(path: "/api/health"))
     }
 
-    public func version() async throws -> VersionResponse {
-        try await send(InterlaceRequest(path: "/api/version"))
-    }
-
-    public func capabilities() async throws -> CapabilitiesResponse {
-        try await send(InterlaceRequest(path: "/api/capabilities"))
-    }
-
-    public func status() async throws -> StatusResponse {
-        try await send(InterlaceRequest(path: "/api/status"))
-    }
-
-    public func systemStats() async throws -> SystemInfo {
-        try await send(InterlaceRequest(path: "/api/system"))
-    }
-
     /// What is on its way; a download leaves the list when it is whole.
     public func downloads() async throws -> [DownloadItem] {
         try await send(InterlaceRequest(path: "/api/downloads"))
@@ -46,13 +30,8 @@ public struct InterlaceClient: Sendable {
     }
 
     @discardableResult
-    public func uploadTorrent(fileName: String, data: Data) async throws -> DownloadResponse {
-        try await multipart("/api/downloads/torrent", fileName: fileName, data: data, contentType: "application/x-bittorrent")
-    }
-
-    @discardableResult
     public func uploadTorrent(fileURL: URL) async throws -> DownloadResponse {
-        try await upload("/api/downloads/torrent", fileURL: fileURL, contentType: "application/x-bittorrent")
+        try await multipart("/api/downloads/torrent", fileURL: fileURL, contentType: "application/x-bittorrent")
     }
 
     @discardableResult
@@ -69,16 +48,6 @@ public struct InterlaceClient: Sendable {
     @discardableResult
     public func removeDownload(gid: String) async throws -> OperationResponse {
         try await send(InterlaceRequest(method: .delete, path: "/api/downloads/\(Self.component(gid))"))
-    }
-
-    public func library(path: String? = nil) async throws -> LibraryResponse {
-        let query = path.map { [InterlaceRequest.QueryItem(name: "path", value: $0)] } ?? []
-        return try await send(InterlaceRequest(path: "/api/library", queryItems: query))
-    }
-
-    @discardableResult
-    public func deleteLibraryItem(path: String) async throws -> CatalogResponse {
-        try await send(json("/api/library", method: .delete, body: PathRequest(path: path)))
     }
 
     public func catalog() async throws -> CatalogResponse {
@@ -214,36 +183,12 @@ public struct InterlaceClient: Sendable {
         ))
     }
 
-    /// `progress` gets the fraction of the file sent, from 0 to 1, off the main actor.
-    @discardableResult
-    public func upload(
-        fileURL: URL, to path: String = "", fileName: String? = nil,
-        progress: (@Sendable (Double) -> Void)? = nil
-    ) async throws -> UploadResponse {
-        try await upload("/api/upload", fileURL: fileURL, fileName: fileName, fields: [("path", path)], progress: progress)
-    }
-
     /// Without a video it is for what is on the TV, which shows it at once.
     @discardableResult
-    public func uploadSubtitle(videoPath: String? = nil, fileName: String, data: Data) async throws -> SubtitleUploadResponse {
-        try await multipart(
-            "/api/upload/subtitle", fileName: fileName, data: data,
-            contentType: "text/plain", fields: videoPath.map { [("video_path", $0)] } ?? []
-        )
-    }
-
-    @discardableResult
     public func uploadSubtitle(videoPath: String? = nil, fileURL: URL) async throws -> SubtitleUploadResponse {
-        try await upload(
-            "/api/upload/subtitle", fileURL: fileURL,
-            contentType: "text/plain", fields: videoPath.map { [("video_path", $0)] } ?? []
+        try await multipart(
+            "/api/upload/subtitle", fileURL: fileURL, contentType: "text/plain", fields: videoPath.map { [("video_path", $0)] } ?? []
         )
-    }
-
-    public func thumbnail(path: String) async throws -> Data {
-        try Self.checked(await transport.perform(InterlaceRequest(
-            path: "/api/thumbnail", queryItems: [.init(name: "path", value: path)]
-        )))
     }
 
     /// That second of a video, 1280 pixels wide, as a JPEG.
@@ -301,11 +246,6 @@ public struct InterlaceClient: Sendable {
     @discardableResult
     public func setPeople(_ people: [String]) async throws -> OperationResponse {
         try await send(json("/api/player/people", body: PeopleRequest(people: people)))
-    }
-
-    @discardableResult
-    public func playPause() async throws -> OperationResponse {
-        try await send(InterlaceRequest(method: .post, path: "/api/player/playpause"))
     }
 
     @discardableResult
@@ -383,26 +323,11 @@ public struct InterlaceClient: Sendable {
     }
 
     private func multipart<Response: Decodable>(
-        _ path: String, fileName: String, data: Data, contentType: String, fields: [(String, String)] = []
+        _ path: String, fileURL: URL, contentType: String, fields: [(String, String)] = []
     ) async throws -> Response {
-        let multipart = try MultipartBody(fields: fields, fileName: fileName, contentType: contentType)
+        let multipart = try MultipartBody(fields: fields, fileName: fileURL.lastPathComponent, contentType: contentType)
         return try await send(InterlaceRequest(
-            method: .post, path: path, body: multipart.body(data), contentType: multipart.contentType
-        ))
-    }
-
-    private func upload<Response: Decodable>(
-        _ path: String, fileURL: URL, fileName: String? = nil,
-        contentType: String = "application/octet-stream", fields: [(String, String)] = [],
-        progress: (@Sendable (Double) -> Void)? = nil
-    ) async throws -> Response {
-        guard let uploadTransport = transport as? any FileUploadTransport else {
-            throw InterlaceError.fileUploadUnsupported
-        }
-        let multipart = try MultipartBody(fields: fields, fileName: fileName ?? fileURL.lastPathComponent, contentType: contentType)
-        let request = InterlaceRequest(method: .post, path: path, contentType: multipart.contentType)
-        return try Self.decode(await uploadTransport.upload(
-            request, fromFile: fileURL, prefix: multipart.prefix, suffix: multipart.suffix, progress: progress
+            method: .post, path: path, body: multipart.body(Data(contentsOf: fileURL)), contentType: multipart.contentType
         ))
     }
 

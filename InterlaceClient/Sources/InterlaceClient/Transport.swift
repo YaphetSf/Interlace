@@ -1,14 +1,14 @@
 import Foundation
 
-public struct InterlaceRequest: Codable, Equatable, Sendable {
-    public enum Method: String, Codable, Sendable {
+public struct InterlaceRequest: Equatable, Sendable {
+    public enum Method: String, Sendable {
         case get = "GET"
         case post = "POST"
         case put = "PUT"
         case delete = "DELETE"
     }
 
-    public struct QueryItem: Codable, Equatable, Sendable {
+    public struct QueryItem: Equatable, Sendable {
         public let name: String
         public let value: String?
 
@@ -40,7 +40,7 @@ public struct InterlaceRequest: Codable, Equatable, Sendable {
     }
 }
 
-public struct InterlaceResponse: Codable, Equatable, Sendable {
+public struct InterlaceResponse: Equatable, Sendable {
     public let status: Int
     public let body: Data
 
@@ -51,19 +51,8 @@ public struct InterlaceResponse: Codable, Equatable, Sendable {
 }
 
 public protocol Transport: Sendable {
-    /// Return HTTP errors unchanged so the client also handles errors delivered by a watch relay.
+    /// An HTTP error comes back as it is; the client says what it means.
     func perform(_ request: InterlaceRequest) async throws -> InterlaceResponse
-}
-
-public protocol FileUploadTransport: Transport {
-    /// Stream `prefix`, the file's bytes, and `suffix` as the request body, reporting the fraction sent.
-    func upload(
-        _ request: InterlaceRequest,
-        fromFile fileURL: URL,
-        prefix: Data,
-        suffix: Data,
-        progress: (@Sendable (Double) -> Void)?
-    ) async throws -> InterlaceResponse
 }
 
 public protocol EventTransport: Transport {

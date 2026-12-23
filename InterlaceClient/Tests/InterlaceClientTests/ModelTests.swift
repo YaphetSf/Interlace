@@ -2,34 +2,6 @@ import Foundation
 import Testing
 @testable import InterlaceClient
 
-@Test func serverMetadataFixturesDecode() throws {
-    #expect(try decodeFixture("ok", as: OperationResponse.self).ok)
-    let version = try decodeFixture("version", as: VersionResponse.self)
-    #expect(version.service == "interlace")
-    #expect(version.version == "0.1.0")
-    let status = try decodeFixture("status", as: StatusResponse.self)
-    #expect(status.ok)
-    #expect(status.service == "interlace")
-    #expect(status.api.basePath == "/api")
-    #expect(status.api.requestBaseUrl == "http://interlace:8000")
-    #expect(status.server.downloadDirConfigured && status.server.downloadDirExists)
-    let capabilities = try decodeFixture("capabilities", as: CapabilitiesResponse.self)
-    #expect(capabilities.api.basePath == "/api")
-    #expect(capabilities.service == "interlace")
-    #expect(capabilities.connectionModes == ["lan", "private_network"])
-    #expect(capabilities.features.downloads.addUri && capabilities.features.downloads.addTorrent)
-    #expect(capabilities.features.downloads.uploadFile && capabilities.features.downloads.pauseResumeRemove)
-    #expect(capabilities.features.library.scanDownloadDir && capabilities.features.library.playLocalFile)
-    let catalog = capabilities.features.catalog
-    #expect(catalog.titles && !catalog.art && catalog.progress && catalog.fileStreaming)
-    let playback = capabilities.features.playback
-    #expect(playback.streamQualities == [.compatible, .p720, .p1080])
-    #expect(playback.streamUrl && playback.websiteUrlResolution && playback.playPauseStop && playback.seek)
-    #expect(playback.volume && playback.mute && playback.audioStreams && playback.videoStreams && playback.subtitles)
-    #expect(playback.audioDelay && playback.subtitleDelay)
-    #expect(!capabilities.features.discovery.bonjour && capabilities.features.discovery.manualBaseUrl)
-}
-
 @Test func catalogFixtureDecodesEveryField() throws {
     let catalog = try decodeFixture("catalog", as: CatalogResponse.self)
     #expect(catalog.titles.count == 3 && catalog.revision == 1763600000000)
@@ -164,7 +136,6 @@ func catalogMediaDecodesHDRAndStreamMetadata(rawValue: String, hdr: HDRFormat) t
     #expect(try decode(#""hdrVivid""#, as: HDRFormat.self) == .other)
     #expect(try decode(#""automatic""#, as: MatchSource.self) == .other)
     #expect(try decode(#""collection""#, as: CatalogKind.self) == .other)
-    #expect(try decode(#""symlink""#, as: LibraryItemType.self) == .other)
     #expect(try decode(#""cast""#, as: PlayerSource.self) == .other)
     #expect(try decode(#""hlg""#, as: HDRFormat.self) == .hlg)
     #expect(throws: DecodingError.self) { try decode("1", as: HDRFormat.self) }
@@ -191,18 +162,6 @@ func catalogMediaDecodesHDRAndStreamMetadata(rawValue: String, hdr: HDRFormat) t
     #expect(catalog.titles.map(\.id) == titles.map { $0["id"] as? String })
     let decoded = catalog.titles[1]
     #expect(decoded.kind == .other && decoded.matched == .other && decoded.files[0].media?.video.hdr == .other)
-}
-
-@Test func capabilitiesLeaveOutStreamQualitiesThisClientCannotRequest() throws {
-    var json = try #require(JSONSerialization.jsonObject(with: fixture("capabilities")) as? [String: Any])
-    var features = try #require(json["features"] as? [String: Any])
-    var playback = try #require(features["playback"] as? [String: Any])
-    playback["streamQualities"] = ["compatible", "2160p", "1080p"]
-    features["playback"] = playback
-    json["features"] = features
-    let capabilities = try JSONDecoder().decode(CapabilitiesResponse.self, from: JSONSerialization.data(withJSONObject: json))
-    #expect(capabilities.features.playback.streamQualities == [.compatible, .p1080])
-    #expect(capabilities.features.playback.subtitleDelay)
 }
 
 @Test func matchFixturesDecodeCandidatesAndManualMatches() throws {
@@ -247,7 +206,7 @@ func catalogMediaDecodesHDRAndStreamMetadata(rawValue: String, hdr: HDRFormat) t
     #expect(fixture.subtitle == .sidecar(label: "cn", name: "The.Office.US.S02E01.1080p.BluRay.x265-RARBG-cn.srt"))
 }
 
-@Test func downloadAndLibraryFixturesDecodeWithoutLosingSizes() throws {
+@Test func downloadAndSubtitleFixturesDecodeWithoutLosingSizes() throws {
     let downloads = try decodeFixture("downloads", as: [DownloadItem].self)
     #expect(downloads[0].id == "0123456789abcdef")
     #expect(downloads[0].isTorrent && downloads[0].error == nil)
@@ -260,26 +219,12 @@ func catalogMediaDecodesHDRAndStreamMetadata(rawValue: String, hdr: HDRFormat) t
     #expect(downloads[1].titleId == nil && downloads[1].title == downloads[1].name && downloads[1].season == nil)
     #expect(try JSONDecoder().decode(DownloadStatus.self, from: Data(#""seeding""#.utf8)) == .other)
     #expect(try decodeFixture("download", as: DownloadResponse.self).gid == downloads[0].gid)
-    let library = try decodeFixture("library", as: LibraryResponse.self)
-    #expect(library.items[0].isDirectory)
-    #expect(library.items[0].size == nil && library.items[0].thumbnail == nil)
-    #expect(library.items[1].id == "/downloads/Film & Cut.mkv")
-    #expect(library.items[1].rel == "Film & Cut.mkv" && library.items[1].size == 8589934592)
-    #expect(library.items[1].thumbnail == "/api/thumbnail?path=/downloads/Film%20%26%20Cut.mkv")
-    #expect(library.disk.total == 1000000000000 && library.disk.percent == 40)
-    let upload = try decodeFixture("upload", as: UploadResponse.self)
-    #expect(upload.ok && upload.filename == "Series/Episode.mkv")
     let subtitle = try decodeFixture("subtitle-upload", as: SubtitleUploadResponse.self)
     #expect(subtitle.ok && subtitle.filename == "Episode.en.srt" && !subtitle.activated)
     #expect(subtitle.path == "/downloads/Series/Episode.en.srt" && subtitle.label == "en")
 }
 
-@Test func systemAndStreamFixturesDecode() throws {
-    let system = try decodeFixture("system", as: SystemInfo.self)
-    #expect(system.cpu.percent == 12.5 && system.cpu.temp == nil)
-    #expect(system.memory.total == 8589934592 && system.memory.percent == 25)
-    #expect(system.network.downloadSpeed == 1048576 && system.network.uploadSpeed == 4096)
-    #expect(system.uptime == 3600)
+@Test func streamFixtureDecodes() throws {
     let stream = try decodeFixture("stream", as: StreamResponse.self)
     #expect(stream.ok && stream.title == "An episode" && stream.source == "youtube" && stream.quality == "1080p")
 }
@@ -333,11 +278,4 @@ func catalogMediaDecodesHDRAndStreamMetadata(rawValue: String, hdr: HDRFormat) t
     #expect(web.active && web.speed == 0 && web.source == .web && web.quality == "1080p" && web.next == nil)
     #expect(web.currentAudioStream == nil && web.currentVideoStream == nil && web.currentSubtitle == nil)
     #expect(!web.subtitleEnabled)
-}
-
-@Test func metadataReportsDeviceKeyAuthenticationAndLANAccess() throws {
-    let capabilities = try decodeFixture("capabilities", as: CapabilitiesResponse.self)
-    let status = try decodeFixture("status", as: StatusResponse.self)
-    #expect(capabilities.auth == "device-key" && capabilities.lan)
-    #expect(status.auth.required && !status.auth.pairing && status.auth.scheme == "device-key")
 }

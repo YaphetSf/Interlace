@@ -1,7 +1,7 @@
 Fixtures follow the return dictionaries in `backend/app.py`, the items of
 `backend/downloads.py`, and `TV.state` in `backend/tv.py`.
 Values are representative contract examples, not recordings from a live server.
-Catalog, progress, subtitle choice, and catalog capability fixtures follow the root README.md API contract.
+Catalog, progress and subtitle choice fixtures follow the root README.md API contract.
 The Office entry includes the README's credits, episode metadata and probed media;
 the unmatched movie and the next episode, which is still arriving, cover nullable
 metadata and unavailable art, and the third title is one whose files are gone.
@@ -11,5 +11,5 @@ Every call that changes the catalog is answered with it.
 `ok.json` covers health, download controls, local playback, and
 player controls. `player-inactive.json` covers the short response when nothing is
 on, `player-away.json` the one when Kodi does not answer, and `player-web.json`
-Kodi's empty current-stream objects. Library directories omit size and thumbnail.
+Kodi's empty current-stream objects.
 The error fixtures represent FastAPI HTTPException and request validation bodies.

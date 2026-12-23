@@ -227,10 +227,6 @@ An error is `{"detail": "<a sentence for a person>"}`; only a malformed request 
 
 - `GET /api/health` — liveness check
 
-Until both phones have the app that does without them there are also `GET` and `DELETE /api/library`,
-`POST /api/upload`, `GET /api/thumbnail`, `/api/system`, `/api/version`, `/api/capabilities` and `/api/status`, with the
-settings `UPLOAD_TMP_DIR`, `THUMBNAIL_CACHE_DIR` and `INTERLACE_VERSION`.
-
 ### Downloads
 
 - `GET /api/downloads` — what is on its way, the failed ones last
@@ -554,7 +550,6 @@ plays or nothing has for 30 s. So does the subtitle one of them chose or sent.
 - `POST /api/player/volume` — `{"level"}`; `POST /api/player/mute` — `{"muted"}`
 - `POST /api/player/subtitle-delay` / `POST /api/player/audio-delay` — `{"direction", "steps"}`; `minus` or `plus`, 25 ms
   a step, one when left out
-- `POST /api/player/playpause` — pauses or goes on, until both phones have the app that does without it
 
 These answer 409 when what is on does not allow it, 502 when Kodi refuses and 503 while Kodi is not running.
 

@@ -941,17 +941,6 @@ def test_progress_requires_finite_nonnegative_seconds(client, mock_download_dir,
     assert response.status_code == 422
 
 
-@pytest.mark.parametrize("token", ["", "configured"])
-def test_catalog_capabilities(client, monkeypatch, token):
-    monkeypatch.setattr(config, "TMDB_TOKEN", token)
-    assert client.get("/api/capabilities").json()["features"]["catalog"] == {
-        "titles": True,
-        "art": bool(token),
-        "progress": True,
-        "fileStreaming": True,
-    }
-
-
 def test_data_dir_is_read_at_call_time(client, mock_download_dir, monkeypatch, tmp_path):
     path = str(mock_download_dir / "tv.mp4")
     watch(client, path)
@@ -1385,14 +1374,6 @@ def test_a_picture_is_served_without_reading_the_disk(client, one_movie, httpx_m
 def test_what_an_older_version_kept_is_filled_in(client, one_movie, httpx_mock):
     episode = one_movie.with_name("Show.S01E01.mkv")
     one_movie.rename(episode)
-    config.DATA_DIR.mkdir()
-    # Seasons were asked for once and for all.
-    with sqlite3.connect(config.DATA_DIR / "library.db") as db:
-        db.execute(
-            "CREATE TABLE seasons (tmdb_id INTEGER, season INTEGER, enriched INTEGER NOT NULL DEFAULT 0, "
-            "PRIMARY KEY (tmdb_id, season))"
-        )
-        db.execute("INSERT INTO seasons VALUES (42, 1, 1)")
     with database() as db:
         db.execute("INSERT INTO episodes (tmdb_id, season, episode, title) VALUES (42, 1, 1, 'Old title')")
         db.execute(

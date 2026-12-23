@@ -65,8 +65,6 @@ def test_dir(tmp_path):
     (tmp_path / "Movies" / "test.mkv").write_text("mkv")
     (tmp_path / "tv.mp4").write_text("mp4")
     (tmp_path / "not-a-video.txt").write_text("text")
-    (tmp_path / "downloading.mkv").write_text("mkv")
-    (tmp_path / "downloading.mkv.aria2").write_text("")
     return tmp_path
 
 

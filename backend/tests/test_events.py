@@ -53,7 +53,6 @@ async def server(monkeypatch, tmp_path):
     """The whole service on a port, since the test client can't read an answer that has no end."""
     monkeypatch.setattr(config, "DOWNLOAD_DIR", tmp_path)
     monkeypatch.setattr(config, "DATA_DIR", tmp_path / "data")
-    monkeypatch.setattr(config, "UPLOAD_TMP_DIR", tmp_path / "uploads")
     monkeypatch.setattr(kodi_client, "AGAIN", 0.02)
     kodi = FakeKodi()
     monkeypatch.setattr(kodi_client, "PORT", await kodi.start())

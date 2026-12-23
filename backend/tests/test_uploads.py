@@ -167,9 +167,8 @@ async def test_an_upload_that_stands_still_is_given_up(root, monkeypatch):
     assert list(root.iterdir()) == []
 
 
-async def test_a_restart_takes_away_what_was_half_sent(root, video, monkeypatch, tmp_path):
+async def test_a_restart_takes_away_what_was_half_sent(root, video):
     (root / ".upload-0123.part").write_bytes(b"half a film")
-    monkeypatch.setattr(config, "UPLOAD_TMP_DIR", tmp_path / "upload-tmp")
     async with app.router.lifespan_context(app):
         assert list(root.iterdir()) == [video]
 

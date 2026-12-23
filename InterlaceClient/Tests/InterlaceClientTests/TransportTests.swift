@@ -3,22 +3,6 @@ import Synchronization
 import Testing
 @testable import InterlaceClient
 
-@Test func requestAndResponseRoundTripInWatchMessageDictionaries() throws {
-    let request = InterlaceRequest(
-        method: .post, path: "/api/upload/subtitle",
-        queryItems: [.init(name: "path", value: "Season 1/Film & Cut.mkv"), .init(name: "flag", value: nil)],
-        body: Data([0, 1, 13, 10, 255]), contentType: "multipart/form-data; boundary=watch"
-    )
-    let response = InterlaceResponse(status: 401, body: try fixture("error"))
-    let message: [String: Data] = ["request": try JSONEncoder().encode(request), "response": try JSONEncoder().encode(response)]
-    let encoded = try PropertyListSerialization.data(fromPropertyList: message, format: .binary, options: 0)
-    let decoded = try #require(PropertyListSerialization.propertyList(from: encoded, format: nil) as? [String: Data])
-    #expect(try JSONDecoder().decode(InterlaceRequest.self, from: #require(decoded["request"])) == request)
-    #expect(try JSONDecoder().decode(InterlaceResponse.self, from: #require(decoded["response"])) == response)
-    let empty = InterlaceRequest(path: "/api/health")
-    #expect(try JSONDecoder().decode(InterlaceRequest.self, from: JSONEncoder().encode(empty)) == empty)
-}
-
 @Test func clientMapsErrorsFromAnyTransport() async throws {
     func client(status: Int, body: Data = Data()) -> InterlaceClient {
         InterlaceClient(transport: FixedTransport(response: .init(status: status, body: body)))
@@ -31,9 +15,6 @@ import Testing
         try await client(status: 502, body: Data("upstream down".utf8)).health()
     }
     await #expect(throws: InterlaceError.badResponse) { try await client(status: 200, body: Data("{}".utf8)).health() }
-    await #expect(throws: InterlaceError.http(status: 404, detail: "")) {
-        try await client(status: 404).thumbnail(path: "/downloads/missing.mkv")
-    }
     await #expect(throws: InterlaceError.http(status: 404, detail: "")) {
         try await client(status: 404).art(titleID: "missing", kind: .poster)
     }
@@ -69,11 +50,8 @@ import Testing
     }
 }
 
-@Test func aRelayWithoutDiskUploadsReportsATypedError() async throws {
+@Test func aRelayHasNoRequestForAFilm() {
     let client = InterlaceClient(transport: FixedTransport(response: .init(status: 200, body: Data())))
-    await #expect(throws: InterlaceError.fileUploadUnsupported) {
-        try await client.upload(fileURL: URL(fileURLWithPath: "/film.mkv"))
-    }
     #expect(throws: InterlaceError.fileUploadUnsupported) { try client.uploadRequest(fileName: "film.mkv") }
 }
 
@@ -83,7 +61,6 @@ private struct Echo: Decodable {
     let incandenza: String?
     let authorization: String?
     let contentType: String?
-    let contentLength: String?
     let body: Data?
 }
 
@@ -100,7 +77,6 @@ private final class EchoProtocol: URLProtocol, @unchecked Sendable {
             payload["incandenza"] = request.value(forHTTPHeaderField: "X-Incandenza")
             payload["authorization"] = request.value(forHTTPHeaderField: "Authorization")
             payload["contentType"] = request.value(forHTTPHeaderField: "Content-Type")
-            payload["contentLength"] = request.value(forHTTPHeaderField: "Content-Length")
             payload["body"] = request.httpBody?.base64EncodedString()
             if let stream = request.httpBodyStream {
                 payload["body"] = try readAll(stream).base64EncodedString()
@@ -187,14 +163,14 @@ private func configuration(_ protocolClass: AnyClass = EchoProtocol.self) -> URL
     #expect(response.status == 401 && !response.body.isEmpty)
 }
 
-@Test func thumbnailsUseTheClientsKey() async throws {
-    let client = InterlaceClient(configuration: configuration(), key: { "thumbnail-key" }) {
+@Test func picturesUseTheClientsKey() async throws {
+    let client = InterlaceClient(configuration: configuration(), key: { "art-key" }) {
         InterlaceEndpoint(url: URL(string: "https://example.test/proxy/")!)
     }
-    let bytes = try await client.thumbnail(path: "/downloads/film.mkv")
+    let bytes = try await client.art(titleID: "Film", kind: .poster)
     let echo = try JSONDecoder().decode(Echo.self, from: bytes)
-    #expect(echo.authorization == "Bearer thumbnail-key" && echo.incandenza == nil)
-    #expect(echo.url == "https://example.test/proxy/api/thumbnail?path=/downloads/film.mkv")
+    #expect(echo.authorization == "Bearer art-key" && echo.incandenza == nil)
+    #expect(echo.url == "https://example.test/proxy/api/art?id=Film&kind=poster")
 }
 
 @Test func inMemoryMultipartUsesTheKey() async throws {
@@ -261,100 +237,14 @@ private func configuration(_ protocolClass: AnyClass = EchoProtocol.self) -> URL
     }
 }
 
-private func temporaryFile(_ bytes: Data) throws -> URL {
-    let directory = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
-    try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
-    let file = directory.appendingPathComponent("film.mkv")
-    try bytes.write(to: file)
-    return file
-}
-
-@Test func multipartStreamsFromTheFileWithBinaryBytesIntact() throws {
-    let bytes = Data((0..<(2 * MultipartFileStream.chunk + 17)).map { UInt8(truncatingIfNeeded: $0 * 7) })
-    let file = try temporaryFile(bytes)
-    defer { try? FileManager.default.removeItem(at: file.deletingLastPathComponent()) }
-    let multipart = try MultipartBody(fields: [("path", "Series")], fileName: "film.mkv", contentType: "application/octet-stream")
-    let body = try MultipartFileBody(fileURL: file, prefix: multipart.prefix, suffix: multipart.suffix)
-    let expected = multipart.prefix + bytes + multipart.suffix
-    #expect(body.length == Int64(expected.count))
-    #expect(try readAll(body.stream()) == expected)
-    #expect(try readAll(body.stream()) == expected)
-    #expect(throws: InterlaceError.invalidRequest) {
-        try MultipartFileBody(fileURL: URL(string: "https://example.test/film.mkv")!, prefix: Data(), suffix: Data())
-    }
-}
-
-@Test func aStoppedMultipartStreamEndsWithoutTheRestOfTheFile() throws {
-    let bytes = Data(repeating: 0x5A, count: 16 * MultipartFileStream.chunk)
-    let file = try temporaryFile(bytes)
-    defer { try? FileManager.default.removeItem(at: file.deletingLastPathComponent()) }
-    let body = try MultipartFileBody(fileURL: file, prefix: Data("head".utf8), suffix: Data("tail".utf8))
-    let stream = try body.stream()
-    stream.open()
-    defer { stream.close() }
-    var buffer = [UInt8](repeating: 0, count: 4096)
-    #expect(stream.read(&buffer, maxLength: buffer.count) > 0)
-    body.stop()
-    var total = 0
-    while true {
-        let count = stream.read(&buffer, maxLength: buffer.count)
-        if count <= 0 { break }
-        total += count
-    }
-    #expect(total < bytes.count)
-}
-
-@Test func uploadProgressReportsEachNewTenthOfAPercent() throws {
-    let file = try temporaryFile(Data([1]))
-    defer { try? FileManager.default.removeItem(at: file.deletingLastPathComponent()) }
-    let reported = Mutex<[Double]>([])
-    let delegate = UploadDelegate(
-        body: try MultipartFileBody(fileURL: file, prefix: Data(), suffix: Data()),
-        progress: { fraction in reported.withLock { $0.append(fraction) } }
-    )
-    let task = URLSession.shared.dataTask(with: URL(string: "http://example.test/api/upload")!)
-    for sent: Int64 in [0, 1, 2, 500_000, 500_001, 999_999, 1_000_000] {
-        delegate.urlSession(.shared, task: task, didSendBodyData: 1, totalBytesSent: sent, totalBytesExpectedToSend: 1_000_000)
-    }
-    #expect(reported.withLock { $0 } == [0.5, 0.999, 1])
-}
-
-@Test func cancellingTheTaskCancelsAnUpload() async throws {
-    let file = try temporaryFile(Data(repeating: 1, count: 4 * MultipartFileStream.chunk))
-    defer { try? FileManager.default.removeItem(at: file.deletingLastPathComponent()) }
+@Test func cancellingTheTaskCancelsItsRequest() async throws {
     let transport = HTTPTransport(configuration: configuration(SilentProtocol.self), key: { "test-device-key" }) {
         InterlaceEndpoint(url: URL(string: "http://example.test")!)
     }
-    let multipart = try MultipartBody(fields: [], fileName: "film.mkv", contentType: "application/octet-stream")
-    let request = InterlaceRequest(method: .post, path: "/api/upload", contentType: multipart.contentType)
-    let upload = Task {
-        try await transport.upload(request, fromFile: file, prefix: multipart.prefix, suffix: multipart.suffix, progress: nil)
-    }
+    let request = Task { try await transport.perform(InterlaceRequest(path: "/api/catalog")) }
     try await Task.sleep(for: .milliseconds(100))
-    upload.cancel()
-    await #expect(throws: CancellationError.self) { try await upload.value }
-}
-
-@Test func httpTransportUploadsTheMultipartFileThroughURLSession() async throws {
-    let directory = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
-    try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
-    defer { try? FileManager.default.removeItem(at: directory) }
-    let file = directory.appendingPathComponent("film.mkv")
-    let bytes = Data([0, 1, 13, 10, 255])
-    try bytes.write(to: file)
-    let transport = HTTPTransport(configuration: configuration(), key: { "test-device-key" }) {
-        InterlaceEndpoint(url: URL(string: "http://example.test")!)
-    }
-    let multipart = try MultipartBody(fields: [("path", "Series")], fileName: "film.mkv", contentType: "application/octet-stream")
-    let request = InterlaceRequest(method: .post, path: "/api/upload", contentType: multipart.contentType)
-    let response = try await transport.upload(request, fromFile: file, prefix: multipart.prefix, suffix: multipart.suffix, progress: nil)
-    let echo = try JSONDecoder().decode(Echo.self, from: response.body)
-    let body = multipart.prefix + bytes + multipart.suffix
-    #expect(echo.incandenza == nil)
-    #expect(echo.authorization == "Bearer test-device-key")
-    #expect(echo.method == "POST" && echo.contentType == multipart.contentType)
-    #expect(echo.contentLength == String(body.count))
-    #expect(echo.body == body)
+    request.cancel()
+    await #expect(throws: CancellationError.self) { try await request.value }
 }
 
 @Test func multipartQuotesUnsafeFileNames() throws {

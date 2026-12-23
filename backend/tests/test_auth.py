@@ -26,22 +26,20 @@ def test_routes_require_a_device_key(headerless_client, method, path):
         assert response.json() == {"detail": "device key required"}
 
 
-@pytest.mark.parametrize("path", ["/api/status", "/api/health"])
 @pytest.mark.parametrize("authorization", [None, "", "Bearer", "Bearer ", "Bearer unknown", f"Basic {DEVICE_KEY}"])
-def test_missing_or_unknown_keys_are_refused(headerless_client, path, authorization):
+def test_missing_or_unknown_keys_are_refused(headerless_client, authorization):
     headers = {"Authorization": authorization} if authorization is not None else {}
-    response = headerless_client.get(path, headers=headers)
+    response = headerless_client.get("/api/health", headers=headers)
 
     assert response.status_code == 401
     assert response.json() == {"detail": "device key required"}
 
 
-@pytest.mark.parametrize("path", ["/api/status", "/api/health"])
-def test_revocation_takes_effect_on_the_next_request(client, device_registry, path):
-    assert client.get(path).status_code == 200
+def test_revocation_takes_effect_on_the_next_request(client, device_registry):
+    assert client.get("/api/health").status_code == 200
     write_registry(device_registry.path, [])
 
-    response = client.get(path)
+    response = client.get("/api/health")
 
     assert response.status_code == 401
     assert response.json() == {"detail": "device key required"}
@@ -49,25 +47,24 @@ def test_revocation_takes_effect_on_the_next_request(client, device_registry, pa
 
 def test_new_devices_take_effect_on_the_next_request(headerless_client, device_registry):
     headers = {"Authorization": "Bearer newly-added-key"}
-    assert headerless_client.get("/api/status", headers=headers).status_code == 401
+    assert headerless_client.get("/api/health", headers=headers).status_code == 401
     write_registry(device_registry.path, [("newly-added-key", "new phone", True)])
 
-    assert headerless_client.get("/api/status", headers=headers).status_code == 200
+    assert headerless_client.get("/api/health", headers=headers).status_code == 200
 
 
 @pytest.mark.parametrize("peer", ["192.168.1.158", "10.0.0.2", "8.8.8.8", "::ffff:192.168.1.158", "testclient", "::1"])
-@pytest.mark.parametrize("path", ["/api/status", "/api/health"])
-def test_a_valid_key_is_served_regardless_of_peer_or_host(peer, path):
+def test_a_valid_key_is_served_regardless_of_peer_or_host(peer):
     client = TestClient(
         app, base_url="http://tv.example.test:8000", client=(peer, 50000),
         headers={"Authorization": f"Bearer {DEVICE_KEY}"},
     )
 
-    assert client.get(path).status_code == 200
+    assert client.get("/api/health").status_code == 200
 
 
 def test_the_marker_header_does_not_authenticate(headerless_client):
-    response = headerless_client.get("/api/status", headers={"X-Incandenza": "1"})
+    response = headerless_client.get("/api/health", headers={"X-Incandenza": "1"})
 
     assert response.status_code == 401
     assert response.json() == {"detail": "device key required"}
@@ -93,25 +90,24 @@ def test_dependency_returns_the_registered_identity(device_registry, admin):
     }
 
 
-@pytest.mark.parametrize("path", ["/api/status", "/api/health"])
 @pytest.mark.parametrize("services", [(), ("home",), ("home", "read", "cards", "chat")])
-def test_a_known_key_without_the_media_service_is_refused_with_403(client, device_registry, path, services):
-    assert client.get(path).status_code == 200
+def test_a_known_key_without_the_media_service_is_refused_with_403(client, device_registry, services):
+    assert client.get("/api/health").status_code == 200
     write_registry(device_registry.path, [(DEVICE_KEY, "test phone", False, services)])
 
-    response = client.get(path)
+    response = client.get("/api/health")
 
     assert response.status_code == 403
     assert response.json() == {"detail": "service not granted"}
     write_registry(device_registry.path, [(DEVICE_KEY, "test phone", False, (*services, "media"))])
-    assert client.get(path).status_code == 200
+    assert client.get("/api/health").status_code == 200
 
 
 @pytest.mark.parametrize("services", ['"media"', '["media", "media"]', '["Media"]', "[1]"])
 def test_a_malformed_service_list_lets_nobody_in(client, device_registry, services):
     device_registry.path.write_text(device_registry.path.read_text().replace('services = ["media"]', f"services = {services}"))
 
-    assert client.get("/api/status").status_code == 503
+    assert client.get("/api/health").status_code == 503
 
 
 def test_registry_is_read_at_initialization(device_registry, monkeypatch):
@@ -125,15 +121,15 @@ def test_registry_is_read_at_initialization(device_registry, monkeypatch):
 
 @pytest.mark.parametrize("content", [None, "invalid toml", "device = 1", '[[device]]\nname = "broken"'])
 def test_a_registry_that_cannot_be_read_lets_nobody_in_and_revokes_nobody(client, device_registry, content):
-    assert client.get("/api/status").status_code == 200
+    assert client.get("/api/health").status_code == 200
     device_registry.path.unlink()
     if content is not None:
         device_registry.path.write_text(content)
 
-    response = client.get("/api/status")
+    response = client.get("/api/health")
     assert (response.status_code, response.json()) == (503, {"detail": "The list of keys cannot be read"})
     write_registry(device_registry.path, [(DEVICE_KEY, "test phone", False)])
-    assert client.get("/api/status").status_code == 200
+    assert client.get("/api/health").status_code == 200
 
 
 def test_a_missing_registry_can_be_created_later(tmp_path):

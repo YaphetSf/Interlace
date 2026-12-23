@@ -1,12 +1,10 @@
 import asyncio
 import errno
-import hashlib
 import logging
 import math
 import os
 import secrets
 import shutil
-import tempfile
 import time
 import unicodedata
 from collections.abc import AsyncIterator
@@ -14,9 +12,7 @@ from contextlib import asynccontextmanager
 from ipaddress import IPv6Address, ip_address
 from pathlib import Path
 from typing import Annotated, Literal
-from urllib.parse import quote
 
-import psutil
 from fastapi import APIRouter, Depends, FastAPI, File, Form, HTTPException, Query, Request, UploadFile
 from fastapi.responses import FileResponse, JSONResponse, Response, StreamingResponse
 from fastapi.sse import EventSourceResponse, ServerSentEvent
@@ -42,9 +38,6 @@ from stream_relay import StreamRelayError, relays
 from stream_resolver import StreamResolutionError
 from tv import TV, NotNow
 
-# (timestamp, bytes_recv, bytes_sent) for network speed delta
-_net_snapshot: tuple[float, int, int] | None = None
-
 logging.basicConfig(level=logging.INFO, format="%(asctime)s [%(levelname)s] %(name)s: %(message)s")
 # It would write a line for every look at aria2.
 logging.getLogger("httpx").setLevel(logging.WARNING)
@@ -54,19 +47,12 @@ logger = logging.getLogger("interlace")
 UPLOAD_IDLE = 300
 
 
-def configure_upload_temp_dir():
-    upload_tmp_dir = config.UPLOAD_TMP_DIR.resolve()
-    upload_tmp_dir.mkdir(parents=True, exist_ok=True)
-    tempfile.tempdir = str(upload_tmp_dir)
-    logger.info("using upload temp dir %s", upload_tmp_dir)
-
-
 @asynccontextmanager
 async def lifespan(app: FastAPI):
-    configure_upload_temp_dir()
+    config.DOWNLOAD_DIR.mkdir(parents=True, exist_ok=True)
     for part in config.DOWNLOAD_DIR.glob(".upload-*.part"):
         part.unlink()
-    logger.info("starting interlace, version=%s", config.INTERLACE_VERSION)
+    logger.info("starting interlace")
     kodi.start()
     tv.start()
     background = [
@@ -167,10 +153,10 @@ async def no_stream(request: Request, error: StreamRelayError):
     return JSONResponse({"detail": str(error)}, 502)
 
 
-def library_path(path: str, *, allow_root: bool = False) -> Path:
+def library_path(path: str) -> Path:
     resolved = Path(path).resolve()
     root = config.DOWNLOAD_DIR.resolve()
-    if root not in resolved.parents and not (allow_root and resolved == root):
+    if root not in resolved.parents:
         raise HTTPException(403, "Access denied: Path outside download directory.")
     return resolved
 
@@ -305,155 +291,6 @@ async def health():
     return {"ok": True}
 
 
-@api.get("/api/version")
-async def version():
-    return {
-        "service": "interlace",
-        "version": config.INTERLACE_VERSION,
-    }
-
-
-@api.get("/api/capabilities")
-async def capabilities():
-    return {
-        "service": "interlace",
-        "api": {
-            "basePath": "/api",
-        },
-        "auth": "device-key",
-        "lan": True,
-        "connectionModes": [
-            "lan",
-            "private_network",
-        ],
-        "features": {
-            "downloads": {
-                "addUri": True,
-                "addTorrent": True,
-                "uploadFile": True,
-                "pauseResumeRemove": True,
-            },
-            "library": {
-                "scanDownloadDir": True,
-                "playLocalFile": True,
-            },
-            "catalog": {
-                "titles": True,
-                "art": bool(config.TMDB_TOKEN),
-                "progress": True,
-                "fileStreaming": True,
-            },
-            "playback": {
-                "streamUrl": True,
-                "websiteUrlResolution": True,
-                "streamQualities": ["compatible", "720p", "1080p"],
-                "playPauseStop": True,
-                "seek": True,
-                "volume": True,
-                "mute": True,
-                "audioStreams": True,
-                "videoStreams": True,
-                "subtitles": True,
-                "audioDelay": True,
-                "subtitleDelay": True,
-            },
-            "discovery": {
-                "bonjour": False,
-                "manualBaseUrl": True,
-            },
-        },
-    }
-
-
-@api.get("/api/status")
-async def status(request: Request):
-    return {
-        "ok": True,
-        "service": "interlace",
-        "version": config.INTERLACE_VERSION,
-        "api": {
-            "basePath": "/api",
-            "requestBaseUrl": str(request.base_url).rstrip("/"),
-        },
-        "server": {
-            "downloadDirConfigured": bool(config.DOWNLOAD_DIR),
-            "downloadDirExists": config.DOWNLOAD_DIR.exists(),
-        },
-        "auth": {
-            "required": True,
-            "pairing": False,
-            "scheme": "device-key",
-        },
-    }
-
-
-# ---------- system stats ----------
-@api.get("/api/system")
-async def system_stats():
-    global _net_snapshot
-
-    cpu_percent = psutil.cpu_percent(interval=None)
-
-    # CPU temperature — try psutil first, then ARM thermal sysfs fallback
-    cpu_temp = None
-    try:
-        temps = psutil.sensors_temperatures()
-        if temps:
-            for entries in temps.values():
-                for entry in entries:
-                    if entry.current and entry.current > 0:
-                        cpu_temp = round(entry.current, 1)
-                        break
-                if cpu_temp is not None:
-                    break
-    except Exception:
-        pass
-
-    if cpu_temp is None:
-        for i in range(10):
-            try:
-                raw = Path(f"/sys/class/thermal/thermal_zone{i}/temp").read_text().strip()
-                val = int(raw)
-                cpu_temp = round(val / 1000.0 if val > 1000 else float(val), 1)
-                break
-            except Exception:
-                continue
-
-    mem = psutil.virtual_memory()
-
-    net = psutil.net_io_counters()
-    now = time.monotonic()
-    download_speed = 0
-    upload_speed = 0
-    if _net_snapshot is not None:
-        last_time, last_recv, last_sent = _net_snapshot
-        dt = now - last_time
-        if dt > 0.1:
-            download_speed = max(0, int((net.bytes_recv - last_recv) / dt))
-            upload_speed = max(0, int((net.bytes_sent - last_sent) / dt))
-    _net_snapshot = (now, net.bytes_recv, net.bytes_sent)
-
-    uptime = int(time.time() - psutil.boot_time())
-
-    return {
-        "cpu": {
-            "percent": cpu_percent,
-            "temp": cpu_temp,
-        },
-        "memory": {
-            "total": mem.total,
-            "used": mem.used,
-            "free": mem.available,
-            "percent": round(mem.percent, 1),
-        },
-        "network": {
-            "download_speed": download_speed,
-            "upload_speed": upload_speed,
-        },
-        "uptime": uptime,
-    }
-
-
 # ---------- downloads ----------
 @api.get("/api/downloads")
 async def list_downloads():
@@ -490,40 +327,6 @@ async def remove_dl(gid: str):
 
 
 # ---------- uploads ----------
-@api.post("/api/upload")
-def upload_file(path: str = Form(""), file: UploadFile = File(...)):
-    try:
-        root = config.DOWNLOAD_DIR.resolve()
-        target_dir = root
-        if path:
-            target_dir = (root / path.strip("/")).resolve()
-            # Security: Prevent directory traversal
-            if root not in target_dir.parents and root != target_dir:
-                raise HTTPException(status_code=403, detail="Access denied: Upload path outside download directory.")
-                
-        # Resolve full path inside target directory, preserving directory structure if file.filename has relative path parts
-        safe_rel_path = Path(file.filename)
-        # Prevent any relative directory traversal in the filename itself
-        clean_parts = [part for part in safe_rel_path.parts if part not in ("..", ".", "/")]
-        if not clean_parts:
-            raise HTTPException(status_code=400, detail="Invalid file name.")
-            
-        target_path = (target_dir / Path(*clean_parts)).resolve()
-        # Security check on final resolved target path
-        if root not in target_path.parents:
-            raise HTTPException(status_code=403, detail="Access denied: File destination outside download directory.")
-
-        target_path.parent.mkdir(parents=True, exist_ok=True)
-        with target_path.open("wb") as buffer:
-            shutil.copyfileobj(file.file, buffer)
-        events.changed("catalog")
-        return {"ok": True, "filename": str(target_path.relative_to(root))}
-    except HTTPException:
-        raise
-    except Exception as e:
-        raise HTTPException(status_code=500, detail=str(e))
-
-
 def sent_name(name: str) -> str:
     """The name of a file from a phone. Apple writes an accent as a character of its own, the rest of the world and
     TMDB with its letter."""
@@ -601,127 +404,6 @@ async def upload_subtitle(file: UploadFile = File(...), video_path: str | None =
         logger.warning("Kodi could not load the subtitle %s: %s", path, error)
         activated = False
     return {"ok": True, "filename": path.name, "path": str(path), "label": label, "activated": activated}
-
-
-# ---------- thumbnails ----------
-
-def _thumbnail_cache_path(video_path: Path) -> Path:
-    """Return a stable cache path for a video file."""
-    h = hashlib.md5(str(video_path).encode()).hexdigest()
-    return config.THUMBNAIL_CACHE_DIR / f"{h}.jpg"
-
-
-async def _generate_thumbnail(video_path: Path) -> Path | None:
-    """Extract a frame at 15s from video_path, save as jpg. Returns cache path or None."""
-    cache_path = _thumbnail_cache_path(video_path)
-    if cache_path.exists():
-        return cache_path
-    config.THUMBNAIL_CACHE_DIR.mkdir(parents=True, exist_ok=True)
-    try:
-        proc = await asyncio.create_subprocess_exec(
-            "ffmpeg", "-ss", "15", "-i", str(video_path),
-            "-vframes", "1", "-q:v", "5",
-            str(cache_path), "-y",
-            stdout=asyncio.subprocess.DEVNULL,
-            stderr=asyncio.subprocess.DEVNULL,
-        )
-        await proc.wait()
-        if proc.returncode == 0 and cache_path.exists():
-            return cache_path
-    except Exception:
-        pass
-    return None
-
-
-@api.get("/api/thumbnail")
-async def thumbnail(path: str):
-    """Serve a lazily-generated thumbnail for a video file."""
-    video_path = library_path(path)
-    if not video_path.is_file():
-        raise HTTPException(status_code=404, detail="Video not found")
-    result = await _generate_thumbnail(video_path)
-    if result is None:
-        raise HTTPException(status_code=404, detail="Thumbnail could not be generated")
-    return FileResponse(result, media_type="image/jpeg")
-
-
-# ---------- library ----------
-@api.get("/api/library")
-async def library(path: str = ""):
-    root = config.DOWNLOAD_DIR.resolve()
-    target_dir = library_path(str(root / path.strip("/")), allow_root=True)
-
-    items = []
-    if target_dir.exists() and target_dir.is_dir():
-        for p in sorted(target_dir.iterdir()):
-            if p.is_dir():
-                # Check recursively if the directory contains at least one video file
-                def has_videos(d: Path) -> bool:
-                    try:
-                        for child in d.rglob("*"):
-                            if child.is_file() and child.suffix.lower() in VIDEO_EXT and not child.with_name(child.name + ".aria2").exists():
-                                return True
-                    except Exception:
-                        pass
-                    return False
-                
-                if has_videos(p):
-                    items.append(
-                        {
-                            "name": p.name,
-                            "type": "directory",
-                            "path": str(p),
-                            "rel": str(p.relative_to(root)),
-                        }
-                    )
-            elif p.is_file():
-                if p.suffix.lower() not in VIDEO_EXT:
-                    continue
-                if p.with_name(p.name + ".aria2").exists():
-                    continue  # still downloading
-                items.append(
-                    {
-                        "name": p.name,
-                        "type": "file",
-                        "path": str(p),
-                        "rel": str(p.relative_to(root)),
-                        "size": p.stat().st_size,
-                        "thumbnail": f"/api/thumbnail?path={quote(str(p))}",
-                    }
-                )
-    # Calculate disk usage using shutil
-    total, used, free = shutil.disk_usage(root) if root.exists() else (0, 0, 0)
-    percent = round((used / total) * 100, 1) if total > 0 else 0.0
-    return {
-        "items": items,
-        "disk": {
-            "total": total,
-            "used": used,
-            "free": free,
-            "percent": percent
-        }
-    }
-
-
-@api.delete("/api/library")
-async def delete_library_item(body: PathIn, person: Person):
-    target_path = library_path(body.path)
-    try:
-        if not target_path.exists():
-            raise HTTPException(status_code=404, detail="Path not found.")
-
-        await tv.leave(target_path)
-        if target_path.is_dir():
-            # Recursively remove the whole folder and everything inside it.
-            shutil.rmtree(target_path)
-        else:
-            target_path.unlink()
-    except HTTPException:
-        raise
-    except Exception as e:
-        raise HTTPException(status_code=500, detail=str(e))
-    events.changed("catalog")
-    return await catalog_library.catalog(person)
 
 
 # ---------- catalog ----------
@@ -1013,12 +695,6 @@ async def player_last(body: LastIn):
 @api.post("/api/player/paused")
 async def paused(body: PausedIn):
     await tv.pause(body.paused)
-    return {"ok": True}
-
-
-@api.post("/api/player/playpause")
-async def pp():
-    await tv.pause(tv.state().get("speed") != 0)
     return {"ok": True}
 
 
