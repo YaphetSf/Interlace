@@ -6,6 +6,7 @@ import logging
 import re
 from contextlib import suppress
 from pathlib import Path
+from urllib.parse import unquote, urlsplit
 
 from starlette.concurrency import run_in_threadpool
 
@@ -47,6 +48,13 @@ def _is_lookup(download: dict) -> bool:
     return download["files"][0]["path"].startswith("[METADATA]")
 
 
+def _link_name(download: dict) -> str:
+    """What a link calls the thing it stands for, while its server has not answered."""
+    uris = download["files"][0]["uris"]
+    link = urlsplit(uris[0]["uri"] if uris else "")
+    return unquote(link.path).rstrip("/").rsplit("/", 1)[-1] or link.hostname or download["gid"]
+
+
 def _files(download: dict) -> dict[Path, float]:
     """How much of each file has arrived. A link has none until its server has answered."""
     return {
@@ -61,10 +69,7 @@ def _item(download: dict) -> dict:
     # A paused one keeps the speed it had for a while.
     speed = int(download["downloadSpeed"]) if download["status"] == "active" else 0
     files = list(_files(download))
-    name = download.get("bittorrent", {}).get("info", {}).get("name") or (files[0].name if files else None)
-    if name is None:
-        uris = download["files"][0]["uris"]
-        name = uris[0]["uri"] if uris else download["gid"]
+    name = download.get("bittorrent", {}).get("info", {}).get("name") or (files[0].name if files else _link_name(download))
     return {
         "gid": download["gid"],
         "name": name,

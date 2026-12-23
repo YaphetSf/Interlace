@@ -116,8 +116,8 @@ def test_only_what_is_still_to_come_is_listed(client, aria2):
     keys = ("gid", "status", "titleId", "title", "season", "left")
     assert [tuple(item[key] for key in keys) for item in listed(client)] == [
         ("film", "downloading", FILM, "Paris Texas", None, 7),
-        ("asking", "downloading", None, "https://example.com/", None, None),
-        ("later", "waiting", None, "https://example.com/", None, None),
+        ("asking", "downloading", None, "example.com", None, None),
+        ("later", "waiting", None, "example.com", None, None),
         ("held", "paused", "Held.2020.mkv", "Held", None, None),
         ("music", "waiting", None, "01.flac", None, None),
     ]
@@ -221,8 +221,8 @@ def test_pausing_and_going_on(client, aria2):
 
 
 def test_adding_a_link(client, aria2):
-    assert client.post("/api/downloads", json={"uri": " https://example.com/film.mkv\n"}).json() == {"gid": "link0"}
-    assert listed(client)[0]["name"] == "https://example.com/film.mkv"
+    assert client.post("/api/downloads", json={"uri": " https://example.com/a/The%20Film.2020.mkv?key=1\n"}).json() == {"gid": "link0"}
+    assert listed(client)[0]["name"] == "The Film.2020.mkv"
     response = client.post("/api/downloads", json={"uri": "film.mkv"})
     assert (response.status_code, response.json()) == (400, {"detail": "That isn't a link to download"})
 
