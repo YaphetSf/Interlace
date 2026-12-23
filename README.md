@@ -239,16 +239,19 @@ and subtitle choices are kept, and its `person` what the app calls them. A key w
 
 ### Catalog
 
-Every visible top-level entry of `DOWNLOAD_DIR`, file or folder, is one title: a
-show when any of its videos is named `SxxEyy`, otherwise a movie. Hidden entries
-(leading `.`), entries without a finished video (a `.aria2` sibling hides a file)
-and `sample` videos are left out. Metadata and art come from TMDB when
-`TMDB_TOKEN` is set, otherwise from the parsed name. Clients never reach TMDB.
+Every visible top-level entry of `DOWNLOAD_DIR` that is or holds a video is one
+title: a show when any of its videos is named `SxxEyy`, otherwise a movie. Hidden
+entries (leading `.`) and `sample` videos are left out. A title is there from the
+moment its download is, under the name its entry gives; what TMDB (with
+`TMDB_TOKEN`) and `ffprobe` say about it is fetched in the background, so the
+catalog waits for neither.
 
 - `GET /api/catalog` — every title and how far everyone is with it
 
 ```json
 {
+  "revision": 1763600000000,
+  "disk": {"free": 324000000000, "total": 490000000000},
   "titles": [
     {
       "id": "The.Office.US.S02.1080p.BluRay.x265-RARBG",
@@ -279,6 +282,8 @@ and `sample` videos are left out. Metadata and art come from TMDB when
           "path": "/downloads/The.Office.US.S02.1080p.BluRay.x265-RARBG/The.Office.US.S02E01.1080p.BluRay.x265-RARBG.mkv",
           "name": "The.Office.US.S02E01.1080p.BluRay.x265-RARBG.mkv",
           "size": 734003200,
+          "download": null,
+          "extra": false,
           "season": 2,
           "episode": 1,
           "lastEpisode": null,
@@ -287,6 +292,7 @@ and `sample` videos are left out. Metadata and art come from TMDB when
           "airDate": "2005-09-20",
           "runtime": 22,
           "still": true,
+          "strip": true,
           "media": {
             "duration": 1318.4,
             "video": {"codec": "hevc", "width": 1920, "height": 1080, "bitDepth": 10, "hdr": null},
@@ -308,14 +314,16 @@ and `sample` videos are left out. Metadata and art come from TMDB when
 }
 ```
 
-`titles` holds those on disk, newest `added` first, then those somebody finished before their files went.
+`revision` rises with every change, by whoever or whatever made it. `disk` is the one the titles are on, in bytes.
+`titles` holds those with a file still arriving, then the others on disk, newest `added` first, then those somebody
+finished before their files went.
 
 | Field | Rule |
 |---|---|
 | `id` | the entry's name under `DOWNLOAD_DIR` |
 | `kind` | `movie` or `show` |
 | `title`, `year` | TMDB's when matched, else parsed from the name; `year` is null when there is none |
-| `season` (title) | the one season the entry's name says it holds, null otherwise |
+| `season` (title) | the one season the entry's name says it holds, null otherwise and when its videos are of several. Such a title wears the season's own poster, overview, year and cast where TMDB has them, the show's otherwise |
 | `overview`, `tmdbId`, `episodeTitle` | null without a TMDB match |
 | `poster`, `backdrop`, `logo` | whether `/api/art` has that image; `logo` is TMDB's English or language-neutral title logo |
 | `runtime` | minutes: a movie's runtime, a show's usual episode length, an episode's own length; null when TMDB has none |
@@ -326,14 +334,17 @@ and `sample` videos are left out. Metadata and art come from TMDB when
 | `cast` | TMDB's billing order, at most twelve; `profile` is whether `/api/art` has the person's photo |
 | `episodeOverview`, `airDate`, `still` | the episode's TMDB overview, air date (`YYYY-MM-DD`) and whether `/api/art` has its still; null / false for files that are not a matched episode |
 | `media` | what `ffprobe` reads from the file, cached by path, size and mtime; null until the file has been probed or when probing fails. `hdr` is `dolbyVision`, `hdr10plus`, `hdr10`, `hlg` or null, the best the file carries; `language` is the stream's ISO 639-2 tag or null; `atmos` marks a Dolby Atmos (TrueHD or E-AC-3 JOC) track |
-| `added` | the entry's mtime, Unix seconds |
-| `people` | how far everyone is, in registry order: `state` is `want` until they play it, `watching` until they finish it, then `watched`, and null when it is not theirs; `since` is when they put it there or last played it, Unix seconds; `next` is the file to go on with: the one they played last, else the show's next unfinished one, and the first once all are finished. A show's unnumbered videos do not count |
+| `added` | the mtime of its newest video, Unix seconds |
+| `people` | how far everyone is, in registry order: `state` is `want` until they play it, `watching` until they finish it, then `watched`, and null when it is not theirs; `since` is when they put it there or last played it, Unix seconds; `next` is the file to go on with: the one they played last, else the next unfinished one, and the first once all are finished; null while that file is still arriving. A title's `extra` files do not count |
 | `company` | the ids of everyone who was watching the last time the caller watched it, on the TV and on a device; the caller alone before that |
 | `screen` | what the caller last watched it on, `tv` or `device`; null before that |
-| `files` | a show's episodes by season and episode, then its unnumbered videos by name; a movie's videos by name; `[]` for a watched title whose files are gone |
+| `files` | a show's episodes by season and episode, specials last; a movie's videos by name; then the `extra` ones. `[]` for a watched title whose files are gone |
+| `download` | how much of the file has arrived, 0 to 1, by aria2's own count (0 for one aria2 does not name that has a `.aria2` beside it or beside its entry); null once it is whole, and only then can it be played |
+| `extra` | neither the film nor an episode: a show's videos without an episode number, a movie's that are less than half as long as its longest |
+| `strip` | whether `/api/strip` has the file's strip of frames |
 | `season`, `episode` | from `SxxEyy`, null otherwise |
 | `lastEpisode` | the last episode of a double-episode file (`S03E12E13`, `S03E12-E13`, `S03E12-13` give 13), null otherwise; such a file's `episodeTitle` joins its episodes' titles with ` / ` and its `runtime` sums theirs |
-| `subtitles` | `.srt .ass .ssa .vtt` files in the video's folder whose name starts with the video's stem; `label` is what sits between the stem and the extension, leading `.`, `-`, `_` and spaces stripped, `""` when nothing is left |
+| `subtitles` | `.srt .ass .ssa .vtt` files named after the video, beside it or in a folder `Subs` or `Subtitles` there; `label` is what sits between the video's stem and the extension, leading `.`, `-`, `_` and spaces stripped, `""` when nothing is left. Then all that lie in `Subs/<the video's stem>/`, and in `Subs/` itself when no other video is beside this one; their `label` is their name without its leading number, so `2_English.srt` and `3_English.srt` are `English` and `English 2` |
 | `progress` | the bookmark of everyone who has one in the file, by person |
 
 - `GET /api/art?id=<title id>&kind=poster|backdrop|logo` — the title's cached image:
@@ -342,9 +353,10 @@ and `sample` videos are left out. Metadata and art come from TMDB when
 - `GET /api/art?id=<title id>&kind=profile&person=<personId>` — a cast or crew member's photo,
   `image/jpeg` 185 px wide; only for a person in that title's `cast` or `crew`
 - `GET /api/art?id=<title id>&kind=still&season=<n>&episode=<n>` — an episode still,
-  `image/jpeg` 300 px wide; only for an episode in that title's `files`
+  `image/jpeg` 1280 px wide; only for an episode in that title's `files`
 
-Clients never reach TMDB: every image is fetched once by the server and served from its cache.
+Clients never reach TMDB: every image is fetched once by the server and served from its cache, `DATA_DIR/art`, which
+can be emptied at any time.
 
 Every call below that changes the catalog returns it, as `GET /api/catalog` does. One that names a title answers
 404 when there is none with that `id`.
@@ -376,7 +388,7 @@ is keyed by the title `id`.
 - `GET /api/catalog/search?id=<title id>&query=<text>` — TMDB candidates of the title's `kind`, at most
   ten in TMDB's order: `[{"tmdbId", "title", "year", "overview", "poster"}]`. `query` defaults to the
   title's current name; `year` and `overview` may be null; `poster` is whether `/api/catalog/poster` has one
-- `GET /api/catalog/poster?id=<title id>&tmdbId=<n>` — a candidate's poster, `image/jpeg` 185 px wide;
+- `GET /api/catalog/poster?id=<title id>&tmdbId=<n>` — a candidate's poster, `image/jpeg` 342 px wide;
   only for a `tmdbId` that the latest search for that title returned, 404 otherwise
 - `POST /api/catalog/match` — `{"id", "tmdbId"}`; stores the manual match and refetches the title's details
   and artwork. A `tmdbId` TMDB does not know for the title's `kind` answers 404
@@ -392,8 +404,12 @@ same name is there to watch again.
 
 - `POST /api/catalog/watched` — `{"id"}`; finishes every file of a title on disk the caller has not, at its known duration
 - `DELETE /api/catalog/watched` — `{"id"}`; forgets the caller's progress in every file of a title on disk
+- `POST /api/catalog/place` — `{"path"}`; the caller goes on from that file: everything before it in its title is
+  watched, it and what follows is not
 - `DELETE /api/catalog/title` — `{"id"}`; deletes the title's entry under `DOWNLOAD_DIR`, a loose file with its
-  sidecar subtitles
+  subtitles
+- `DELETE /api/catalog/file` — `{"path"}`; deletes one file with its subtitles and everyone's places in it. A title's
+  last file takes the title along, as above
 
 ### Progress
 

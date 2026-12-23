@@ -1,4 +1,6 @@
 {
+  "revision": 1763600000000,
+  "disk": {"free": 324000000000, "total": 490000000000},
   "titles": [
     {
       "id": "Unmatched.1080p.mkv",
@@ -28,6 +30,8 @@
           "path": "/downloads/Unmatched.1080p.mkv",
           "name": "Unmatched.1080p.mkv",
           "size": 8589934592,
+          "download": null,
+          "extra": false,
           "season": null,
           "episode": null,
           "lastEpisode": null,
@@ -36,6 +40,7 @@
           "airDate": null,
           "runtime": null,
           "still": false,
+          "strip": false,
           "media": null,
           "subtitles": [],
           "progress": {}
@@ -70,6 +75,8 @@
           "path": "/downloads/The.Office.US.S02.1080p.BluRay.x265-RARBG/The.Office.US.S02E01.1080p.BluRay.x265-RARBG.mkv",
           "name": "The.Office.US.S02E01.1080p.BluRay.x265-RARBG.mkv",
           "size": 734003200,
+          "download": null,
+          "extra": false,
           "season": 2,
           "episode": 1,
           "lastEpisode": null,
@@ -78,6 +85,7 @@
           "airDate": "2005-09-20",
           "runtime": 22,
           "still": true,
+          "strip": true,
           "media": {
             "duration": 1318.4,
             "video": {"codec": "hevc", "width": 1920, "height": 1080, "bitDepth": 10, "hdr": null},
@@ -99,6 +107,8 @@
           "path": "/downloads/The.Office.US.S02.1080p.BluRay.x265-RARBG/The.Office.US.S02E02.1080p.BluRay.x265-RARBG.mkv",
           "name": "The.Office.US.S02E02.1080p.BluRay.x265-RARBG.mkv",
           "size": 735051776,
+          "download": 0.4,
+          "extra": false,
           "season": 2,
           "episode": 2,
           "lastEpisode": null,
@@ -107,6 +117,7 @@
           "airDate": null,
           "runtime": null,
           "still": false,
+          "strip": false,
           "media": null,
           "subtitles": [],
           "progress": {}

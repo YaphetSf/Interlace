@@ -170,12 +170,25 @@ public struct DiskInfo: Codable, Equatable, Sendable {
 
 /// A title this client cannot decode is left out rather than failing the whole catalog.
 public struct CatalogResponse: Codable, Equatable, Sendable {
-    /// The titles on disk, newest first, then those somebody watched before their files went.
+    /// Rises with every change, so an older answer that comes late can be told from the newest.
+    public let revision: Int
+    public let disk: CatalogDisk
+    /// The titles still arriving, the others on disk, newest first, then those somebody watched before their files
+    /// went.
     public let titles: [CatalogTitle]
 
     public init(from decoder: any Decoder) throws {
-        titles = try decoder.container(keyedBy: CodingKeys.self).decodeLossy([CatalogTitle].self, forKey: .titles)
+        let values = try decoder.container(keyedBy: CodingKeys.self)
+        revision = try values.decode(Int.self, forKey: .revision)
+        disk = try values.decode(CatalogDisk.self, forKey: .disk)
+        titles = try values.decodeLossy([CatalogTitle].self, forKey: .titles)
     }
+}
+
+/// The disk the titles are on, in bytes.
+public struct CatalogDisk: Codable, Equatable, Sendable {
+    public let free: Int64
+    public let total: Int64
 }
 
 /// How far somebody is with a title.
@@ -189,7 +202,7 @@ public struct CatalogStanding: Codable, Equatable, Sendable {
     /// nil when the title is not theirs.
     public let state: State?
     public let since: Int?
-    /// The file they go on with; nil once the files are gone.
+    /// The file they go on with; nil while it is still arriving, and once the files are gone.
     public let next: CatalogFile.ID?
 }
 
@@ -280,6 +293,10 @@ public struct CatalogFile: Codable, Equatable, Identifiable, Sendable {
     public let path: String
     public let name: String
     public let size: Int64
+    /// How much of it has arrived, from 0 to 1; nil once it is whole, and only then can it be played.
+    public let download: Double?
+    /// Neither the film nor an episode.
+    public let extra: Bool
     public let season: Int?
     public let episode: Int?
     /// The last episode a double-episode file holds, as 13 for S03E12E13; nil for one episode.
@@ -289,6 +306,8 @@ public struct CatalogFile: Codable, Equatable, Identifiable, Sendable {
     public let airDate: String?
     public let runtime: Int?
     public let still: Bool
+    /// Whether its strip of frames can be asked for.
+    public let strip: Bool
     public let media: CatalogMedia?
     public let subtitles: [CatalogSubtitle]
     /// Everyone's bookmark in it, by person.

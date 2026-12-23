@@ -59,6 +59,8 @@ import Testing
     #expect(try await client.clearMatch(titleID: matchTitleID) == catalog)
     #expect(try await client.markWatched(titleID: matchTitleID) == catalog)
     #expect(try await client.markUnwatched(titleID: matchTitleID) == catalog)
+    #expect(try await client.goOn(from: "/downloads/Series/Episode.mkv") == catalog)
+    #expect(try await client.deleteFile(path: "/downloads/Series/Episode.mkv") == catalog)
     #expect(try await client.deleteTitle(titleID: matchTitleID) == catalog)
     #expect(try await client.addBookmark(titleID: matchTitleID) == catalog)
     #expect(try await client.removeBookmark(titleID: matchTitleID) == catalog)
@@ -132,6 +134,8 @@ import Testing
         .init(method: .delete, path: "/api/catalog/match", json: #"{"id":"\#(matchTitleID)"}"#),
         .init(method: .post, path: "/api/catalog/watched", json: #"{"id":"\#(matchTitleID)"}"#),
         .init(method: .delete, path: "/api/catalog/watched", json: #"{"id":"\#(matchTitleID)"}"#),
+        .init(method: .post, path: "/api/catalog/place", json: #"{"path":"/downloads/Series/Episode.mkv"}"#),
+        .init(method: .delete, path: "/api/catalog/file", json: #"{"path":"/downloads/Series/Episode.mkv"}"#),
         .init(method: .delete, path: "/api/catalog/title", json: #"{"id":"\#(matchTitleID)"}"#),
         .init(method: .post, path: "/api/bookmark", json: #"{"id":"\#(matchTitleID)"}"#),
         .init(method: .delete, path: "/api/bookmark", json: #"{"id":"\#(matchTitleID)"}"#),

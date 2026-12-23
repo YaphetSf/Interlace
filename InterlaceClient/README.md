@@ -1,6 +1,6 @@
 # InterlaceClient
 
-Interlace's `/api` contract for iOS, macOS, and watchOS. Requires Swift 6 and OS 26.
+Interlace's `/api` contract for iOS 27, watchOS 27 and macOS 26, in Swift 6.
 
 ```swift
 import InterlaceClient
@@ -25,8 +25,10 @@ call its `HTTPTransport.perform(_:)`, and send the encoded `InterlaceResponse`
 back. Requests contain no endpoint; the phone supplies its own.
 Transports return non-2xx statuses unchanged; the client maps them to typed errors.
 
-`catalog()` and `art(titleID:kind:)` fetch titles and images; `progress(path:)` reads everyone's bookmark in a file and `saveProgress(path:position:duration:people:sitting:)` moves those of the people watching; `play(path:people:position:)` and `setPeople(_:)` say who is watching the TV. `markWatched(titleID:)` and `markUnwatched(titleID:)` finish or clear a whole title; `deleteTitle(titleID:)` deletes its files. `addBookmark(titleID:)` and `removeBookmark(titleID:)` make a title the key's person's or not. `subtitleChoice(path:)` and `saveSubtitleChoice(path:choice:)` read and store the subtitle picked for a file.
-Every call that changes the catalog returns the new one, so an app shows it without reading again.
+`catalog()` and `art(titleID:kind:)` fetch titles and images; `progress(path:)` reads everyone's bookmark in a file and `saveProgress(path:position:duration:people:sitting:)` moves those of the people watching; `play(path:people:position:)` and `setPeople(_:)` say who is watching the TV. `markWatched(titleID:)` and `markUnwatched(titleID:)` finish or clear a whole title, and `goOn(from:)` puts the key's person at one of its files; `deleteTitle(titleID:)` deletes its files, `deleteFile(path:)` one of them. `addBookmark(titleID:)` and `removeBookmark(titleID:)` make a title the key's person's or not. `subtitleChoice(path:)` and `saveSubtitleChoice(path:choice:)` read and store the subtitle picked for a file.
+Every call that changes the catalog returns the new one, so an app shows it without reading again; the higher
+`revision` is the newer one. A file with a `download` is still arriving and cannot be played yet, and
+`CatalogTitle.next(for:)` is nil while that is the one to go on with.
 `HTTPTransport.fileRequest(path:)` builds an authenticated request for file streaming.
 Only `HTTPTransport` streams files; a watch relay cannot.
 

@@ -1,9 +1,9 @@
+import asyncio
 import os
 import re
 import sqlite3
 import subprocess
-import threading
-from concurrent.futures import ThreadPoolExecutor
+import time
 from pathlib import Path
 from types import SimpleNamespace
 
@@ -12,7 +12,9 @@ import pytest
 from fastapi.testclient import TestClient
 
 import config
+import events
 import library
+import store
 import tmdb
 from app import app
 from library import ParsedName, parse_name
@@ -55,8 +57,12 @@ def isolated_catalog(monkeypatch, tmp_path):
     monkeypatch.setattr(config, "TMDB_TOKEN", "")
     monkeypatch.setattr(config, "TMDB_LANGUAGE", "en-US")
     monkeypatch.setattr("media.probe", lambda *args, **kwargs: None)
-    yield
-    library.close_media_probes()
+    monkeypatch.setattr("library.shutil.disk_usage", lambda path: SimpleNamespace(total=100, free=40))
+
+
+def catch_up():
+    """What the service does in the background."""
+    asyncio.run(library.catch_up())
 
 
 @pytest.fixture
@@ -80,8 +86,6 @@ def catalog_dir(mock_download_dir, monkeypatch):
                 (entry / "unrelated.srt").write_bytes(b"not a sidecar")
                 (entry / "Extras.mkv").write_bytes(b"extra")
                 (entry / "SeasonOnly.S02.mkv").write_bytes(b"extra")
-                (entry / "The.Office.US.S02E03.mkv").write_bytes(b"partial")
-                (entry / "The.Office.US.S02E03.mkv.aria2").touch()
             elif name == TWIN_PEAKS:
                 (entry / NAMES[7][0]).write_bytes(b"episode")
             else:
@@ -93,19 +97,15 @@ def catalog_dir(mock_download_dir, monkeypatch):
             hidden = entry / ".hidden"
             hidden.mkdir()
             (hidden / "hidden.mkv").write_bytes(b"hidden")
-        os.utime(entry, (1000.75 + index, 1000.75 + index))
+        for path in [entry, *entry.rglob("*")]:
+            os.utime(path, (1000.75 + index, 1000.75 + index))
     (root / "thunderbird.tmp").write_bytes(b"temporary")
-    (root / "Incomplete.mkv").write_bytes(b"partial")
-    (root / "Incomplete.mkv.aria2").touch()
     (root / "Sample.mkv").write_bytes(b"sample")
-    for name in (".hidden", "NoVideos", "OnlyPartial", "OnlySample"):
+    for name in (".hidden", "NoVideos", "OnlySample"):
         entry = root / name
         entry.mkdir()
         if name == ".hidden":
             (entry / "hidden.mkv").write_bytes(b"hidden")
-        elif name == "OnlyPartial":
-            (entry / "partial.mkv").write_bytes(b"partial")
-            (entry / "partial.mkv.aria2").touch()
         elif name == "OnlySample":
             (entry / "sample.mkv").write_bytes(b"sample")
     return root
@@ -144,7 +144,8 @@ def test_catalog_without_token(client, catalog_dir, httpx_mock):
     response = client.get("/api/catalog")
     assert response.status_code == 200
     data = response.json()
-    assert set(data) == {"titles"}
+    assert set(data) == {"revision", "disk", "titles"} and data["revision"] == events.revision
+    assert data["disk"] == {"free": 40, "total": 100}
     titles = data["titles"]
     assert len(titles) == 7
     assert [title["added"] for title in titles] == list(range(1006, 999, -1))
@@ -190,6 +191,8 @@ def test_catalog_without_token(client, catalog_dir, httpx_mock):
                 "path",
                 "name",
                 "size",
+                "download",
+                "extra",
                 "season",
                 "episode",
                 "lastEpisode",
@@ -198,6 +201,7 @@ def test_catalog_without_token(client, catalog_dir, httpx_mock):
                 "airDate",
                 "runtime",
                 "still",
+                "strip",
                 "media",
                 "subtitles",
                 "progress",
@@ -207,7 +211,8 @@ def test_catalog_without_token(client, catalog_dir, httpx_mock):
             assert file["size"] == Path(file["path"]).stat().st_size
             assert file["progress"] == {} and file["episodeTitle"] is None
             assert file["episodeOverview"] is None and file["airDate"] is None and file["runtime"] is None
-            assert file["still"] is False and file["media"] is None
+            assert file["still"] is False and file["strip"] is False and file["media"] is None
+            assert file["download"] is None and file["extra"] is (title["kind"] == "show" and file["episode"] is None)
     office = next(title for title in titles if title["id"] == OFFICE)
     assert [file["episode"] for file in office["files"]] == [1, 2, 10, None, None]
     assert [file["season"] for file in office["files"]] == [2, 2, 2, None, None]
@@ -291,6 +296,7 @@ def test_catalog_tmdb_and_art_are_cached(client, catalog_dir, monkeypatch, httpx
             )
             return httpx.Response(200, json={})
         assert path in ("/3/tv/2316/season/2", "/3/tv/1920/season/1")
+        assert request.url.params["append_to_response"] == "credits"
         return httpx.Response(
             200,
             json={
@@ -305,9 +311,12 @@ def test_catalog_tmdb_and_art_are_cached(client, catalog_dir, monkeypatch, httpx
     httpx_mock.add_callback(
         tmdb_response, url=re.compile(r"https://(?:api\.themoviedb|image\.tmdb)\.org/.*"), is_reusable=True
     )
-    response = client.get("/api/catalog")
-    assert response.status_code == 200
-    data = response.json()
+    before = client.get("/api/catalog").json()
+    assert calls == [] and all(title["tmdbId"] is None for title in before["titles"])
+    catch_up()
+    data = client.get("/api/catalog").json()
+    # Once for each title that gained something.
+    assert data["revision"] == before["revision"] + 7
     assert len(data["titles"]) == 7
     for title in data["titles"]:
         assert title["tmdbId"] is not None and title["matched"] == "auto"
@@ -329,20 +338,16 @@ def test_catalog_tmdb_and_art_are_cached(client, catalog_dir, monkeypatch, httpx
         assert art.status_code == 200
         assert art.headers["content-type"] == "image/jpeg"
         assert art.content == f"image:/t/p/{width}/{source}".encode()
-    count = len(calls)
+    catch_up()
     assert client.get("/api/catalog").json() == data
-    assert len(calls) == count
-    assert count == 31  # Eight searches, seven details, two seasons and fourteen images.
+    assert len(calls) == 31  # Eight searches, seven details, two seasons and fourteen images.
     assert client.get("/api/art", params={"id": OFFICE, "kind": "other"}).status_code == 422
     assert client.get("/api/art", params={"id": "../missing", "kind": "poster"}).status_code == 404
 
+    # Without the token what TMDB has said stays.
     monkeypatch.setattr(config, "TMDB_TOKEN", "")
-    plain = client.get("/api/catalog").json()
-    office = next(title for title in plain["titles"] if title["id"] == OFFICE)
-    assert office["title"] == "The Office US" and office["tmdbId"] is None and office["matched"] is None
-    assert office["poster"] is False and office["backdrop"] is False
-    assert office["files"][0]["episodeTitle"] is None
-    assert len(calls) == count
+    catch_up()
+    assert client.get("/api/catalog").json() == data and len(calls) == 31
 
 
 @pytest.fixture
@@ -356,12 +361,39 @@ def one_movie(mock_download_dir, monkeypatch):
     return movie
 
 
-def test_empty_search_is_cached(client, one_movie, httpx_mock):
+def only_title(client):
+    [title] = client.get("/api/catalog").json()["titles"]
+    return title
+
+
+def test_an_empty_search_holds_for_a_week(client, one_movie, httpx_mock):
+    def look_back(days):
+        with database() as db:
+            db.execute("UPDATE matches SET looked_up = ?", (time.time() - days * 86400,))
+        catch_up()
+
     httpx_mock.add_response(json={"results": []})
+    catch_up()
+    look_back(6)
+    assert only_title(client)["tmdbId"] is None and len(httpx_mock.get_requests()) == 1
+    httpx_mock.add_response(json={"results": [{"id": 42, "title": "Out now"}]})
+    httpx_mock.add_response(json={})
+    look_back(8)
+    assert only_title(client)["title"] == "Out now"
+
+
+def test_a_tmdb_that_is_away_holds_nobody_up(client, one_movie, httpx_mock):
+    httpx_mock.add_exception(httpx.ReadTimeout("slow"))
     first = client.get("/api/catalog").json()
-    assert first["titles"][0]["tmdbId"] is None
+    assert first["titles"][0]["title"] == "Film" and not httpx_mock.get_requests()
+    catch_up()
     assert client.get("/api/catalog").json() == first
-    assert len(httpx_mock.get_requests()) == 1
+    httpx_mock.add_response(json={"results": [{"id": 42, "title": "Matched", "poster_path": "/poster.jpg"}]})
+    httpx_mock.add_response(json={})
+    httpx_mock.add_response(content=b"poster")
+    catch_up()
+    later = client.get("/api/catalog").json()
+    assert later["revision"] > first["revision"] and later["titles"][0]["poster"] is True
 
 
 @pytest.mark.parametrize("failure", ["network", "http", "json"])
@@ -374,12 +406,12 @@ def test_failed_search_is_retried(client, one_movie, httpx_mock, failure):
         httpx_mock.add_response(content=b"not json")
     httpx_mock.add_response(json={"results": [{"id": 42, "title": "Matched", "release_date": "2021-01-01"}]})
     httpx_mock.add_response(json={})
-    response = client.get("/api/catalog")
-    assert response.status_code == 200
-    assert response.json()["titles"][0]["title"] == "Film"
+    catch_up()
+    assert only_title(client)["title"] == "Film"
     with sqlite3.connect(config.DATA_DIR / "library.db") as db:
         assert db.execute("SELECT COUNT(*) FROM matches").fetchone()[0] == 0
-    title = client.get("/api/catalog").json()["titles"][0]
+    catch_up()
+    title = only_title(client)
     assert (title["title"], title["year"], title["tmdbId"]) == ("Matched", 2021, 42)
     assert len(httpx_mock.get_requests()) == 3
 
@@ -389,13 +421,12 @@ def test_failed_image_is_retried_without_search(client, one_movie, httpx_mock):
     httpx_mock.add_response(json={})
     httpx_mock.add_response(status_code=503)
     httpx_mock.add_response(content=b"poster")
-    first = client.get("/api/catalog")
-    assert first.status_code == 200
-    assert first.json()["titles"][0]["poster"] is False
+    catch_up()
+    assert only_title(client)["poster"] is False
     assert client.get("/api/art", params={"id": one_movie.name, "kind": "poster"}).status_code == 404
-    second = client.get("/api/catalog").json()
-    assert second["titles"][0]["poster"] is True
-    assert client.get("/api/catalog").json() == second
+    catch_up()
+    assert only_title(client)["poster"] is True
+    catch_up()
     requests = httpx_mock.get_requests()
     assert len(requests) == 4
     assert requests[2].url == requests[3].url
@@ -498,8 +529,9 @@ def watch_dir(mock_download_dir, monkeypatch):
     (downloading / "Busy.S01E01.mkv").write_bytes(b"episode")
     (root / "Busy.S01.aria2").touch()
     (root / "Unseen.2021.mkv").write_bytes(b"movie")
-    for index, entry in enumerate(("Show.S01", "Movie.2020.mkv", "Busy.S01", "Unseen.2021.mkv")):
-        os.utime(root / entry, (500 + index, 500 + index))
+    for index, name in enumerate(("Show.S01", "Movie.2020.mkv", "Busy.S01", "Unseen.2021.mkv")):
+        for path in [root / name, *(root / name).rglob("*")]:
+            os.utime(path, (500 + index, 500 + index))
     return SimpleNamespace(root=root, now=now, show=show)
 
 
@@ -533,7 +565,7 @@ def titled(catalog, title_id):
 
 
 def test_a_title_from_wanted_to_watched(client, watch_dir):
-    library = ["Unseen.2021.mkv", "Busy.S01", "Movie.2020.mkv", "Show.S01"]
+    library = ["Busy.S01", "Unseen.2021.mkv", "Movie.2020.mkv", "Show.S01"]
     episode1, episode2 = watch_dir.show / "Show.S01E01.mkv", watch_dir.show / "Show.S01E02.mkv"
     response = client.post("/api/bookmark", json={"id": "Unseen.2021.mkv"})
     assert response.status_code == 200
@@ -557,7 +589,7 @@ def test_a_title_from_wanted_to_watched(client, watch_dir):
         "watching": [],
         "watched": ["Show.S01", "Movie.2020.mkv"],
     }
-    assert [mine(catalog, title_id)["since"] for title_id in library] == [1000, None, 1500, 2000]
+    assert [mine(catalog, title_id)["since"] for title_id in library] == [None, 1000, 1500, 2000]
     # Watched, it starts over from the first episode.
     assert mine(catalog, "Show.S01")["next"] == str(episode1)
 
@@ -585,6 +617,159 @@ def test_mark_watched_and_unwatched(client, watch_dir):
     assert response.status_code == 200
     assert all(file["progress"] == {} for file in titled(response.json(), "Show.S01")["files"])
     assert standing(response.json()) == {"want": ["Show.S01"], "watching": [], "watched": []}
+
+
+def test_going_on_from_an_episode(client, show_dir):
+    show = show_dir("Show", "Show.S01E01.mkv", "Show.S01E02.mkv", "Show.S02E01.mkv", "Show.S02E02.mkv", "Extras.mkv")
+    first, second, third, fourth, extras = (
+        show / name
+        for name in ("Show.S01E01.mkv", "Show.S01E02.mkv", "Show.S02E01.mkv", "Show.S02E02.mkv", "Extras.mkv")
+    )
+    watch(client, first, 10, 1320)
+    watch(client, fourth, 20, 1320)
+
+    def place(path):
+        response = client.post("/api/catalog/place", json={"path": str(path)})
+        assert response.status_code == 200
+        [title] = response.json()["titles"]
+        marks = [file["progress"].get("test phone") for file in title["files"]]
+        return title["people"][0]["state"], title["people"][0]["next"], [mark and mark["finished"] for mark in marks]
+
+    assert place(third) == ("watching", str(third), [True, True, None, None, None])
+    assert mark(client, first)["duration"] == 1320
+    # Back again: what was watched after it no longer is.
+    assert place(second) == ("watching", str(second), [True, None, None, None, None])
+    assert place(first) == ("want", str(first), [None] * 5)
+    for path, status in ((extras, 404), (show / "Missing.mkv", 404), ("/etc/passwd", 403)):
+        assert client.post("/api/catalog/place", json={"path": str(path)}).status_code == status
+
+
+def test_a_file_shows_how_much_of_it_has_arrived(client, watch_dir, monkeypatch):
+    busy = watch_dir.root / "Busy.S01"
+    whole, coming = busy / "Busy.S01E01.mkv", busy / "Busy.S01E02.mkv"
+    coming.write_bytes(b"holes")
+    probed = []
+    monkeypatch.setattr("media.probe", lambda path, timeout: probed.append(path.name))
+
+    def busy_title():
+        catalog = client.get("/api/catalog").json()
+        # What is arriving goes first, whatever its files' dates.
+        assert catalog["titles"][0]["id"] == "Busy.S01"
+        return catalog["titles"][0]
+
+    # Without word from aria2, its control file beside the folder says that these are not whole.
+    assert [file["download"] for file in busy_title()["files"]] == [0, 0]
+    monkeypatch.setattr("library.arriving", {str(whole): 1.0, str(coming): 0.4})
+    assert [file["download"] for file in busy_title()["files"]] == [None, 0.4]
+    catch_up()
+    assert sorted(probed) == ["Busy.S01E01.mkv", "Extras.mkv", "Movie.2020.mkv", "Show.S01E01.mkv"] + [
+        "Show.S01E02.mkv",
+        "Unseen.2021.mkv",
+    ]
+    client.post("/api/bookmark", json={"id": "Busy.S01"})
+    assert busy_title()["people"][0]["next"] == str(whole)
+    # The next episode is not passed over because it is still on its way.
+    finish(client, whole)
+    assert (busy_title()["people"][0]["state"], busy_title()["people"][0]["next"]) == ("watching", None)
+    assert client.post("/api/play", json={"path": str(coming)}).json() == {"detail": "Still downloading"}
+
+    monkeypatch.setattr("library.arriving", {})
+    (watch_dir.root / "Busy.S01.aria2").unlink()
+    assert busy_title()["people"][0]["next"] == str(coming)
+    # A single file has its control file beside itself.
+    Path(f"{coming}.aria2").touch()
+    assert [file["download"] for file in busy_title()["files"]] == [None, 0]
+
+
+def test_a_new_subtitle_leaves_a_title_where_it_stands(client, watch_dir):
+    before = [(title["id"], title["added"]) for title in client.get("/api/catalog").json()["titles"]]
+    (watch_dir.show / "Show.S01E01.en.srt").write_bytes(b"subtitle")
+    assert [(title["id"], title["added"]) for title in client.get("/api/catalog").json()["titles"]] == before
+
+
+def test_a_title_that_goes_while_it_is_read_is_left_out(client, watch_dir, monkeypatch):
+    stat = Path.stat
+
+    def vanishing(path, **options):
+        if path.name == "Show.S01E02.mkv" and not options:
+            raise FileNotFoundError(path)
+        return stat(path, **options)
+
+    monkeypatch.setattr(Path, "is_file", lambda path: path.suffix in (".mkv", ".srt"))
+    monkeypatch.setattr(Path, "stat", vanishing)
+    response = client.get("/api/catalog")
+    assert response.status_code == 200
+    assert ids(response.json()["titles"]) == ["Busy.S01", "Unseen.2021.mkv", "Movie.2020.mkv"]
+
+
+@pytest.mark.parametrize(
+    ("names", "lengths", "extras"),
+    [
+        (("Film.mkv", "Making.Of.mkv"), (97, 12), [False, True]),
+        (("Film.CD1.mkv", "Film.CD2.mkv"), (61, 58), [False, False]),
+    ],
+)
+def test_a_featurette_is_no_part_of_the_film(client, show_dir, monkeypatch, names, lengths, extras):
+    film = show_dir("Film.2020", *names)
+    monkeypatch.setattr(config, "TMDB_TOKEN", "")
+    for name, length in zip(names, lengths, strict=True):
+        (film / name).write_bytes(b"0" * length)
+
+    def told():
+        title = only_title(client)
+        assert [file["extra"] for file in title["files"]] == extras
+        return title["people"][0]["state"], title["people"][0]["next"]
+
+    finish(client, film / names[0])
+    expected = ("watched", str(film / names[0])) if extras[1] else ("watching", str(film / names[1]))
+    # By their sizes, then by what ffprobe says; the smaller file could be the longer one.
+    assert told() == expected
+    for name in names:
+        (film / name).write_bytes(b"0")
+    monkeypatch.setattr("media.probe", lambda path, timeout: media_of(60.0 * lengths[names.index(path.name)]))
+    catch_up()
+    assert told() == expected
+
+
+def test_subtitles_in_a_folder_beside_the_video(client, show_dir):
+    show = show_dir("Show.S01", "Show.S01E01.mp4", "Show.S01E02.mp4")
+    for path in (
+        "Show.S01E01.zh.srt",
+        "Subs/Show.S01E01/2_English.srt",
+        "Subs/Show.S01E01/3_English.srt",
+        "Subs/Show.S01E01/10_French.srt",
+        "Subs/Show.S01E01/cover.jpg",
+        "Subs/Show.S01E02/2_English.srt",
+        "Subs/Show.S01E02.de.srt",
+        "Subs/unrelated.srt",
+    ):
+        (show / path).parent.mkdir(parents=True, exist_ok=True)
+        (show / path).write_text(path)
+    files = only_title(client)["files"]
+    assert [[subtitle["label"] for subtitle in file["subtitles"]] for file in files] == [
+        ["zh", "English", "English 2", "French"],
+        ["de", "English"],
+    ]
+    served = client.get("/api/file", params={"path": files[0]["subtitles"][2]["path"]})
+    assert served.status_code == 200 and served.text == "Subs/Show.S01E01/3_English.srt"
+
+
+def test_a_films_subtitles_need_not_carry_its_name(client, show_dir):
+    film = show_dir("Film.2020", "Film.2020.1080p.mkv")
+    (film / "Subtitles").mkdir()
+    (film / "Subtitles" / "2_English.srt").touch()
+    assert [subtitle["label"] for subtitle in only_title(client)["files"][0]["subtitles"]] == ["English"]
+
+
+def test_the_catalog_travels_compressed(client, catalog_dir):
+    response = client.get("/api/catalog", headers={"Accept-Encoding": "gzip"})
+    assert response.headers["content-encoding"] == "gzip" and len(response.json()["titles"]) == 7
+    video = catalog_dir / OFFICE / NAMES[5][0]
+    video.write_bytes(b"0" * 4096)
+    part = client.get(
+        "/api/file", params={"path": str(video)}, headers={"Accept-Encoding": "gzip", "Range": "bytes=0-2047"}
+    )
+    assert part.status_code == 206 and "content-encoding" not in part.headers and len(part.content) == 2048
 
 
 @pytest.mark.parametrize(
@@ -643,12 +828,50 @@ def test_deleting_a_watched_title_keeps_it_among_the_watched(client, watch_dir):
     watch_dir.show.mkdir()
     (watch_dir.show / "Show.S01E01.mkv").write_bytes(b"episode")
     catalog = client.get("/api/catalog").json()
-    assert on_disk(catalog) == ["Show.S01", "Busy.S01"]
+    assert on_disk(catalog) == ["Busy.S01", "Show.S01"]
     assert standing(catalog) == {"want": ["Show.S01"], "watching": [], "watched": ["Movie.2020.mkv"]}
 
     # One whose files are gone leaves for good with the last bookmark.
     catalog = client.request("DELETE", "/api/bookmark", json={"id": "Movie.2020.mkv"}).json()
     assert "Movie.2020.mkv" not in ids(catalog["titles"])
+
+
+def delete_file(client, path):
+    return client.request("DELETE", "/api/catalog/file", json={"path": str(path)})
+
+
+def rows(table):
+    with sqlite3.connect(config.DATA_DIR / "library.db") as db:
+        return db.execute(f"SELECT path FROM {table}").fetchall()
+
+
+def test_an_episode_goes_with_its_subtitles_and_records(client, show_dir):
+    show = show_dir("Show", "Show.S1E1.mkv", "Show.S1E10.mkv")
+    first, tenth = show / "Show.S1E1.mkv", show / "Show.S1E10.mkv"
+    for path in ("Show.S1E1.en.srt", "Show.S1E10.en.srt", "Subs/Show.S1E1/2_English.srt"):
+        (show / path).parent.mkdir(parents=True, exist_ok=True)
+        (show / path).touch()
+    for path in (first, tenth):
+        watch(client, path)
+        client.post("/api/subtitle-choice", json={"path": str(path), "subtitle": {"kind": "off"}})
+    catch_up()
+    [title] = delete_file(client, first).json()["titles"]
+    assert [file["name"] for file in title["files"]] == ["Show.S1E10.mkv"]
+    assert sorted(path.name for path in show.rglob("*")) == ["Show.S1E10.en.srt", "Show.S1E10.mkv"]
+    for table in ("progress", "subtitle_choices", "media"):
+        assert rows(table) == [(str(tenth),)]
+    for path, status in ((first, 404), (show / "Show.S1E10.en.srt", 404), ("/etc/passwd", 403)):
+        assert delete_file(client, path).status_code == status
+
+
+def test_a_file_that_is_the_whole_title_takes_it_along(client, show_dir):
+    folder = show_dir("Film (2020)", "Film.2020.mkv")
+    for name in ("Film.2020.en.srt", "RARBG.txt", "Sample.mkv"):
+        (folder / name).touch()
+    finish(client, folder / "Film.2020.mkv")
+    catalog = delete_file(client, folder / "Film.2020.mkv").json()
+    assert not folder.exists()
+    assert standing(catalog)["watched"] == ["Film (2020)"] and on_disk(catalog) == []
 
 
 def test_a_failed_delete_leaves_the_title_on_disk(client, watch_dir, monkeypatch):
@@ -661,7 +884,8 @@ def test_a_failed_delete_leaves_the_title_on_disk(client, watch_dir, monkeypatch
         return unlink(path, *args, **kwargs)
 
     monkeypatch.setattr(Path, "unlink", failing)
-    assert delete(client, "Movie.2020.mkv").status_code == 500
+    response = delete(client, "Movie.2020.mkv")
+    assert (response.status_code, response.json()["detail"]) == (500, "The files could not be deleted")
     assert (watch_dir.root / "Movie.2020.mkv").is_file()
     catalog = client.get("/api/catalog").json()
     assert standing(catalog)["watched"] == ["Movie.2020.mkv"]
@@ -833,51 +1057,197 @@ def test_catalog_does_not_follow_symlinks_outside_root(client, mock_download_dir
     assert titles[0]["files"][0]["subtitles"] == []
 
 
+SHOW_SEARCH = "https://api.themoviedb.org/3/search/tv?query=Show&language=en-US"
+
+
+def season_url(number, tmdb_id=42):
+    return f"https://api.themoviedb.org/3/tv/{tmdb_id}/season/{number}?language=en-US&append_to_response=credits"
+
+
+def show_details(tmdb_id=42):
+    return re.compile(rf"https://api.themoviedb.org/3/tv/{tmdb_id}\?")
+
+
+@pytest.fixture
+def show_dir(mock_download_dir, monkeypatch):
+    """Makes shows out of the names of their files."""
+    root = mock_download_dir / "shows"
+    root.mkdir()
+    monkeypatch.setattr(config, "DOWNLOAD_DIR", root)
+    monkeypatch.setattr(config, "TMDB_TOKEN", "test-token")
+
+    def make(entry, *names):
+        (root / entry).mkdir()
+        for name in names:
+            (root / entry / name).write_bytes(b"episode")
+        return root / entry
+
+    return make
+
+
 @pytest.mark.parametrize("empty", [True, False])
-def test_seasons_are_retried_then_cached(client, mock_download_dir, monkeypatch, httpx_mock, empty):
-    root = mock_download_dir / "seasons"
-    root.mkdir()
-    monkeypatch.setattr(config, "DOWNLOAD_DIR", root)
-    monkeypatch.setattr(config, "TMDB_TOKEN", "test-token")
-    show = root / "Show"
-    show.mkdir()
-    for season in (1, 2):
-        (show / f"Show.S{season:02}E01.mkv").write_bytes(b"episode")
-    search = "https://api.themoviedb.org/3/search/tv?query=Show&language=en-US"
-    season1 = "https://api.themoviedb.org/3/tv/42/season/1?language=en-US"
-    season2 = "https://api.themoviedb.org/3/tv/42/season/2?language=en-US"
-    httpx_mock.add_response(url=search, json={"results": [{"id": 42, "name": "Matched Show"}]})
-    httpx_mock.add_response(url=re.compile(r"https://api.themoviedb.org/3/tv/42\?"), json={})
-    httpx_mock.add_response(url=season1, status_code=503)
-    httpx_mock.add_response(url=season2, json={"episodes": [{"episode_number": 1, "name": "Season two"}]})
-    httpx_mock.add_response(url=season1, json={"episodes": [] if empty else [{"episode_number": 1, "name": "Pilot"}]})
-    response = client.get("/api/catalog")
-    assert response.status_code == 200
-    files = response.json()["titles"][0]["files"]
-    assert [file["episodeTitle"] for file in files] == [None, "Season two"]
-    second = client.get("/api/catalog").json()
-    files = second["titles"][0]["files"]
-    assert [file["episodeTitle"] for file in files] == [None if empty else "Pilot", "Season two"]
-    assert client.get("/api/catalog").json() == second
-    assert len(httpx_mock.get_requests()) == 5
-
-
-def test_double_episode_takes_its_place_in_the_season(client, mock_download_dir, monkeypatch, httpx_mock):
-    root = mock_download_dir / "double"
-    root.mkdir()
-    monkeypatch.setattr(config, "DOWNLOAD_DIR", root)
-    monkeypatch.setattr(config, "TMDB_TOKEN", "test-token")
-    show = root / "Show.S03"
-    show.mkdir()
-    for name in ("Show.S03E11.mkv", "Show.S03E12E13.mkv", "Show.S03E14.mkv", "Show.S03E15-E16.mkv"):
-        (show / name).write_bytes(b"episode")
+def test_seasons_are_retried_then_cached(client, show_dir, httpx_mock, empty):
+    show_dir("Show", "Show.S01E01.mkv", "Show.S02E01.mkv")
+    httpx_mock.add_response(url=SHOW_SEARCH, json={"results": [{"id": 42, "name": "Matched Show"}]})
+    httpx_mock.add_response(url=show_details(), json={}, is_reusable=True)
+    httpx_mock.add_response(url=season_url(1), status_code=503)
+    catch_up()
+    assert only_title(client)["title"] == "Matched Show"
+    assert [file["episodeTitle"] for file in only_title(client)["files"]] == [None, None]
     httpx_mock.add_response(
-        url="https://api.themoviedb.org/3/search/tv?query=Show&language=en-US",
-        json={"results": [{"id": 42, "name": "Show"}]},
+        url=season_url(1), json={"episodes": [] if empty else [{"episode_number": 1, "name": "Pilot"}]}
     )
-    httpx_mock.add_response(url=re.compile(r"https://api.themoviedb.org/3/tv/42\?"), json={})
+    httpx_mock.add_response(url=season_url(2), json={"episodes": [{"episode_number": 1, "name": "Season two"}]})
+    catch_up()
+    assert [file["episodeTitle"] for file in only_title(client)["files"]] == [None if empty else "Pilot", "Season two"]
+    count = len(httpx_mock.get_requests())
+    catch_up()
+    assert len(httpx_mock.get_requests()) == count
+
+
+def test_a_season_on_the_air_is_asked_for_once_a_day(client, show_dir, httpx_mock, monkeypatch):
+    show_dir("Show.S01", "Show.S01E01.mkv", "Show.S01E02.mkv")
+    clock = SimpleNamespace(now=time.time())
+    monkeypatch.setattr("library.time", SimpleNamespace(**vars(time) | {"time": lambda: clock.now}))
+
+    def date(days_ago):
+        return time.strftime("%Y-%m-%d", time.gmtime(clock.now - days_ago * 86400))
+
+    def episode(number, aired, **known):
+        return {"episode_number": number, "name": f"Episode {number}", "air_date": aired} | known
+
+    def asked(hours, *answers):
+        """How many requests a round this much later makes."""
+        for answer in answers:
+            httpx_mock.add_response(url=season_url(1), json={"episodes": answer})
+        count, revision = len(httpx_mock.get_requests()), events.revision
+        clock.now += hours * 3600
+        catch_up()
+        return len(httpx_mock.get_requests()) - count, events.revision - revision
+
+    known = {"overview": "Told", "runtime": 50}
+    httpx_mock.add_response(url=SHOW_SEARCH, json={"results": [{"id": 42, "name": "Show"}]})
+    httpx_mock.add_response(url=show_details(), json={}, is_reusable=True)
+    httpx_mock.add_response(url=re.compile(r"https://image.tmdb.org/t/p/w1280/\w+.jpg"), content=b"still", is_reusable=True)
+    first = episode(1, date(9), still_path="/first.jpg", **known)
+    # The search, the details, the season and the first still.
+    assert asked(0, [first]) == (4, 1)
+    assert asked(23) == (0, 0)
+    # A day later the details and the season again; nothing is new, so nobody has to read the catalog.
+    assert asked(2, [first]) == (2, 0)
+    aired = date(0)
+    assert asked(25, [first, episode(2, aired)]) == (2, 1)
+    assert [file["episodeTitle"] for file in only_title(client)["files"]] == ["Episode 1", "Episode 2"]
+    second = episode(2, aired, still_path="/second.jpg", **known) | {"name": "The Heist"}
+    assert asked(25, [first, second]) == (3, 1)
+    files = only_title(client)["files"]
+    assert files[1]["episodeTitle"] == "The Heist" and files[1]["still"] is True
+    assert asked(25) == (0, 0)
+
+
+def test_an_old_season_that_lacks_something_is_left_alone(client, show_dir, httpx_mock):
+    show_dir("Show.S01", "Show.S01E01.mkv")
+    httpx_mock.add_response(url=SHOW_SEARCH, json={"results": [{"id": 42, "name": "Show"}]})
+    httpx_mock.add_response(url=show_details(), json={})
     httpx_mock.add_response(
-        url="https://api.themoviedb.org/3/tv/42/season/3?language=en-US",
+        url=season_url(1), json={"episodes": [{"episode_number": 1, "name": "Pilot", "air_date": "1961-01-01"}]}
+    )
+    catch_up()
+    with database() as db:
+        db.execute("UPDATE seasons SET fetched = 1")
+    catch_up()
+    assert len(httpx_mock.get_requests()) == 3
+
+
+def test_a_season_wears_its_own_cover_overview_year_and_cast(client, show_dir, httpx_mock):
+    show_dir("Show.S01", "Show.S01E01.mkv")
+    show_dir("Show.S04", "Show.S04E01.mkv")
+    # One name holds several seasons, so it is the show itself.
+    show_dir("Show.S01-S02.Complete", "Show.S01E01.mkv", "Show.S02E01.mkv", "Show.S00E01.mkv")
+
+    def actor(person_id, name):
+        return {"id": person_id, "name": name, "character": "Detective", "order": 0, "profile_path": None}
+
+    httpx_mock.add_response(url=SHOW_SEARCH, json={"results": [{"id": 42, "name": "Show"}]}, is_reusable=True)
+    httpx_mock.add_response(
+        url=show_details(),
+        json={
+            "name": "Show",
+            "first_air_date": "2014-01-12",
+            "overview": "The show",
+            "poster_path": "/latest.jpg",
+            "backdrop_path": "/back.jpg",
+            "created_by": [{"id": 1, "name": "Creator"}],
+            "genres": [{"name": "Crime"}],
+            "credits": {"cast": [actor(4, "Of the latest season")]},
+        },
+        is_reusable=True,
+    )
+    httpx_mock.add_response(
+        url=season_url(1),
+        json={
+            "episodes": [],
+            "air_date": "2015-06-21",
+            "overview": "The first season",
+            "poster_path": "/first.jpg",
+            "credits": {"cast": [actor(1, "Of the first season")]},
+        },
+        is_reusable=True,
+    )
+    for number in (0, 2, 4):
+        # TMDB says nothing of its own about these.
+        httpx_mock.add_response(url=season_url(number), json={"episodes": [], "overview": "", "credits": {"cast": []}})
+    httpx_mock.add_response(url=re.compile(r"https://image.tmdb.org/.*"), content=b"image", is_reusable=True)
+    catch_up()
+    catalog = client.get("/api/catalog").json()
+
+    def dress(title_id):
+        title = titled(catalog, title_id)
+        return title["season"], title["year"], title["overview"], [actor["name"] for actor in title["cast"]]
+
+    assert dress("Show.S01") == (1, 2015, "The first season", ["Of the first season"])
+    assert dress("Show.S04") == (4, 2014, "The show", ["Of the latest season"])
+    assert dress("Show.S01-S02.Complete") == (None, 2014, "The show", ["Of the latest season"])
+    for title in catalog["titles"]:
+        assert (title["title"], title["genres"], title["crew"][0]["name"]) == ("Show", ["Crime"], "Creator")
+        assert title["poster"] is True and title["backdrop"] is True
+    posters = [client.get("/api/art", params={"id": title["id"], "kind": "poster"}).content for title in catalog["titles"]]
+    assert posters == [b"image"] * 3
+    fetched = [request.url.path for request in httpx_mock.get_requests() if request.url.host == "image.tmdb.org"]
+    # Seasons of one show share the pictures they have in common.
+    assert sorted(fetched) == ["/t/p/w1280/back.jpg", "/t/p/w500/first.jpg", "/t/p/w500/latest.jpg"]
+
+
+def test_the_year_in_a_name_finds_the_show(client, show_dir, httpx_mock):
+    show_dir("Show (2014) Season 1", "Show.S01E01.mkv")
+    httpx_mock.add_response(
+        url=SHOW_SEARCH + "&first_air_date_year=2014", json={"results": [{"id": 42, "name": "Of 2014"}]}
+    )
+    httpx_mock.add_response(url=show_details(), json={})
+    httpx_mock.add_response(url=season_url(1), json={"episodes": []})
+    catch_up()
+    assert only_title(client)["title"] == "Of 2014"
+
+
+def test_a_year_that_finds_no_show_is_left_out(client, show_dir, httpx_mock):
+    show_dir("Show UK (2024) S04", "Show.S04E01.mkv")
+    for query in ("Show+UK", "Show"):
+        for year in ("&first_air_date_year=2024", ""):
+            httpx_mock.add_response(
+                url=f"https://api.themoviedb.org/3/search/tv?query={query}&language=en-US{year}", json={"results": []}
+            )
+    catch_up()
+    assert only_title(client)["tmdbId"] is None
+    catch_up()
+    assert len(httpx_mock.get_requests()) == 4
+
+
+def test_double_episode_takes_its_place_in_the_season(client, show_dir, httpx_mock):
+    show_dir("Show.S03", "Show.S03E11.mkv", "Show.S03E12E13.mkv", "Show.S03E14.mkv", "Show.S03E15-E16.mkv")
+    httpx_mock.add_response(url=SHOW_SEARCH, json={"results": [{"id": 42, "name": "Show"}]})
+    httpx_mock.add_response(url=show_details(), json={})
+    httpx_mock.add_response(
+        url=season_url(3),
         json={
             "episodes": [
                 {"episode_number": 11, "name": "Back from Vacation", "runtime": 22},
@@ -888,6 +1258,7 @@ def test_double_episode_takes_its_place_in_the_season(client, mock_download_dir,
             ]
         },
     )
+    catch_up()
     files = client.get("/api/catalog").json()["titles"][0]["files"]
     assert [(file["season"], file["episode"], file["lastEpisode"]) for file in files] == [
         (3, 11, None),
@@ -909,25 +1280,6 @@ def test_double_episode_takes_its_place_in_the_season(client, mock_download_dir,
     assert standing(client.get("/api/catalog").json())["watching"] == ["Show.S03"]
     finish(client, files[3]["path"])
     assert standing(client.get("/api/catalog").json())["watched"] == ["Show.S03"]
-
-
-def test_uk_show_fallback_is_cached(client, mock_download_dir, monkeypatch, httpx_mock):
-    root = mock_download_dir / "uk"
-    root.mkdir()
-    monkeypatch.setattr(config, "DOWNLOAD_DIR", root)
-    monkeypatch.setattr(config, "TMDB_TOKEN", "test-token")
-    (root / "The.Office.UK.S01E01.mkv").write_bytes(b"episode")
-    httpx_mock.add_response(
-        url="https://api.themoviedb.org/3/search/tv?query=The+Office+UK&language=en-US", json={"results": []}
-    )
-    httpx_mock.add_response(
-        url="https://api.themoviedb.org/3/search/tv?query=The+Office&language=en-US", json={"results": []}
-    )
-    first = client.get("/api/catalog").json()
-    assert first["titles"][0]["title"] == "The Office UK"
-    assert first["titles"][0]["tmdbId"] is None
-    assert client.get("/api/catalog").json() == first
-    assert len(httpx_mock.get_requests()) == 2
 
 
 def test_movie_details_and_new_art(client, one_movie, httpx_mock):
@@ -980,7 +1332,8 @@ def test_movie_details_and_new_art(client, one_movie, httpx_mock):
         httpx_mock.add_response(
             url=f"https://image.tmdb.org/t/p/w185/actor{index}.jpg", content=f"actor{index}".encode()
         )
-    title = client.get("/api/catalog").json()["titles"][0]
+    catch_up()
+    title = only_title(client)
     assert title["runtime"] == 121 and title["certification"] == "15"
     assert title["genres"] == ["Drama", "Comedy"]
     assert title["crew"] == [
@@ -1004,8 +1357,8 @@ def test_movie_details_and_new_art(client, one_movie, httpx_mock):
     director = client.get("/api/art", params={"id": one_movie.name, "kind": "profile", "person": 510})
     assert director.status_code == 200 and director.content == b"burton"
     # A file on disk alone never authorizes art for somebody outside the exposed cast and crew.
-    for person in (14, 700, 514):
-        tmdb.art_path(one_movie.name, "profile", person=person).write_bytes(b"not in the catalog entry")
+    for name in ("/actor14.jpg", "/writer.jpg"):
+        tmdb.art_path("profile", name).write_bytes(b"not in the catalog entry")
     for params in (
         {"kind": "profile"},
         {"kind": "profile", "person": 14},
@@ -1015,21 +1368,33 @@ def test_movie_details_and_new_art(client, one_movie, httpx_mock):
         {"kind": "still", "season": 1, "episode": 1},
     ):
         assert client.get("/api/art", params={"id": one_movie.name, **params}).status_code == 404
-    count = len(httpx_mock.get_requests())
-    assert client.get("/api/catalog").json()["titles"][0] == title
-    assert len(httpx_mock.get_requests()) == count == 10
-    one_movie.unlink()
-    for params in ({"kind": "logo"}, {"kind": "profile", "person": 0}, {"kind": "profile", "person": 510}):
-        assert client.get("/api/art", params={"id": one_movie.name, **params}).status_code == 404
-    assert len(httpx_mock.get_requests()) == count
+    catch_up()
+    assert only_title(client) == title and len(httpx_mock.get_requests()) == 10
 
 
-def test_show_details_episode_art_and_old_cache_upgrade(client, one_movie, httpx_mock):
+def test_a_picture_is_served_without_reading_the_disk(client, one_movie, httpx_mock, monkeypatch):
+    httpx_mock.add_response(json={"results": [{"id": 42, "title": "Film", "poster_path": "/poster.jpg"}]})
+    httpx_mock.add_response(json={})
+    httpx_mock.add_response(content=b"poster")
+    catch_up()
+    walked = []
+    monkeypatch.setattr("library._videos", lambda *args: walked.append(args) or [])
+    assert client.get("/api/art", params={"id": one_movie.name, "kind": "poster"}).content == b"poster"
+    assert walked == []
+
+
+def test_what_an_older_version_kept_is_filled_in(client, one_movie, httpx_mock):
     episode = one_movie.with_name("Show.S01E01.mkv")
     one_movie.rename(episode)
-    # Rows from before rich metadata, including a season already marked cached.
+    config.DATA_DIR.mkdir()
+    # Seasons were asked for once and for all.
+    with sqlite3.connect(config.DATA_DIR / "library.db") as db:
+        db.execute(
+            "CREATE TABLE seasons (tmdb_id INTEGER, season INTEGER, enriched INTEGER NOT NULL DEFAULT 0, "
+            "PRIMARY KEY (tmdb_id, season))"
+        )
+        db.execute("INSERT INTO seasons VALUES (42, 1, 1)")
     with database() as db:
-        db.execute("INSERT INTO seasons (tmdb_id, season) VALUES (42, 1)")
         db.execute("INSERT INTO episodes (tmdb_id, season, episode, title) VALUES (42, 1, 1, 'Old title')")
         db.execute(
             "INSERT INTO matches (title_id, tmdb_id, title, year, overview, poster_path, looked_up) "
@@ -1037,9 +1402,8 @@ def test_show_details_episode_art_and_old_cache_upgrade(client, one_movie, httpx
             (episode.name,),
         )
     watch(client, episode, 5)
-    poster = tmdb.art_path(episode.name, "poster")
-    poster.parent.mkdir()
-    poster.write_bytes(b"old poster")
+    tmdb.art_path("poster", "/poster.jpg").parent.mkdir()
+    tmdb.art_path("poster", "/poster.jpg").write_bytes(b"old poster")
     httpx_mock.add_response(
         url=re.compile(r"https://api.themoviedb.org/3/tv/42\?"),
         json={
@@ -1055,7 +1419,7 @@ def test_show_details_episode_art_and_old_cache_upgrade(client, one_movie, httpx
     )
     httpx_mock.add_response(url="https://image.tmdb.org/t/p/w500/neutral.png", content=b"neutral logo")
     httpx_mock.add_response(
-        url="https://api.themoviedb.org/3/tv/42/season/1?language=en-US",
+        url=season_url(1),
         json={
             "episodes": [
                 {
@@ -1070,7 +1434,8 @@ def test_show_details_episode_art_and_old_cache_upgrade(client, one_movie, httpx
             ]
         },
     )
-    httpx_mock.add_response(url="https://image.tmdb.org/t/p/w300/pilot.jpg", content=b"pilot still")
+    httpx_mock.add_response(url="https://image.tmdb.org/t/p/w1280/pilot.jpg", content=b"pilot still")
+    catch_up()
     first = client.get("/api/catalog").json()
     title = first["titles"][0]
     assert title["runtime"] == 22 and title["certification"] == "12" and title["logo"] is True
@@ -1089,8 +1454,7 @@ def test_show_details_episode_art_and_old_cache_upgrade(client, one_movie, httpx
     assert file["progress"]["test phone"]["position"] == 5 and mine(first, episode.name)["next"] == str(episode)
     art = client.get("/api/art", params={"id": episode.name, "kind": "still", "season": 1, "episode": 1})
     assert art.status_code == 200 and art.content == b"pilot still" and art.headers["content-type"] == "image/jpeg"
-    # Even cached season metadata and art cannot expose an episode absent from the title's files.
-    tmdb.art_path(episode.name, "still", season=1, episode=2).write_bytes(b"outside files")
+    # The picture of an episode that is not here is never fetched.
     for params in (
         {"kind": "still"},
         {"kind": "still", "season": 1},
@@ -1098,14 +1462,10 @@ def test_show_details_episode_art_and_old_cache_upgrade(client, one_movie, httpx
         {"kind": "still", "season": -1, "episode": 1},
     ):
         assert client.get("/api/art", params={"id": episode.name, **params}).status_code == 404
+    catch_up()
     assert client.get("/api/catalog").json() == first
     assert len(httpx_mock.get_requests()) == 4
     assert client.get("/api/art", params={"id": episode.name, "kind": "poster"}).content == b"old poster"
-    episode.with_name(episode.name + ".aria2").touch()
-    assert (
-        client.get("/api/art", params={"id": episode.name, "kind": "still", "season": 1, "episode": 1}).status_code
-        == 404
-    )
 
 
 @pytest.mark.parametrize("failure", ["http", "json", "network"])
@@ -1118,164 +1478,131 @@ def test_details_are_retried_without_repeating_search(client, one_movie, httpx_m
     else:
         httpx_mock.add_exception(httpx.ConnectError("offline"))
     httpx_mock.add_response(json={"runtime": 90})
-    first = client.get("/api/catalog").json()["titles"][0]
-    assert first["title"] == "Matched" and first["runtime"] is None
-    second = client.get("/api/catalog").json()
-    assert second["titles"][0]["runtime"] == 90
-    assert client.get("/api/catalog").json() == second
+    revision = events.revision
+    catch_up()
+    assert only_title(client)["title"] == "Matched" and only_title(client)["runtime"] is None
+    assert events.revision == revision + 1
+    catch_up()
+    assert only_title(client)["runtime"] == 90
+    catch_up()
     requests = httpx_mock.get_requests()
     assert len(requests) == 3 and requests[1].url == requests[2].url
 
 
-@pytest.mark.parametrize("change", ["size", "mtime"])
-def test_media_cache_and_file_invalidation(client, one_movie, monkeypatch, change):
-    monkeypatch.setattr(config, "TMDB_TOKEN", "")
-    calls = []
-    metadata = {
-        "duration": 10.0,
-        "video": {"codec": "h264", "width": 16, "height": 16, "bitDepth": 8, "hdr": None},
-        "audio": [],
-        "subtitles": [],
-    }
+def media_of(duration):
+    video = {"codec": "h264", "width": 16, "height": 16, "bitDepth": 8, "hdr": None}
+    return {"duration": duration, "video": video, "audio": [], "subtitles": []}
 
-    def probe(path, **kwargs):
-        calls.append(path)
-        return metadata
+
+@pytest.fixture
+def probes(one_movie, monkeypatch):
+    """What ffprobe is asked, with a film of ten seconds for an answer."""
+    monkeypatch.setattr(config, "TMDB_TOKEN", "")
+    asked = SimpleNamespace(paths=[], answer=lambda path: media_of(10.0))
+
+    def probe(path, timeout):
+        asked.paths.append(path)
+        return asked.answer(path)
 
     monkeypatch.setattr("media.probe", probe)
-    first = client.get("/api/catalog").json()
-    assert first["titles"][0]["files"][0]["media"] is None
-    library.close_media_probes()
-    second = client.get("/api/catalog").json()
-    assert second["titles"][0]["files"][0]["media"] == metadata
-    assert calls == [one_movie]
+    return asked
+
+
+@pytest.mark.parametrize("change", ["size", "mtime"])
+def test_a_file_is_probed_once_and_again_when_it_is_another(client, one_movie, probes, change):
+    assert only_title(client)["files"][0]["media"] is None and probes.paths == []
+    revision = events.revision
+    for _ in range(2):
+        catch_up()
+        assert only_title(client)["files"][0]["media"] == media_of(10.0)
+    assert probes.paths == [one_movie] and events.revision == revision + 1
     stat = one_movie.stat()
     if change == "size":
         one_movie.write_bytes(b"larger video")
         os.utime(one_movie, ns=(stat.st_atime_ns, stat.st_mtime_ns))
     else:
         os.utime(one_movie, ns=(stat.st_atime_ns, stat.st_mtime_ns + 1))
-    third = client.get("/api/catalog").json()
-    assert third["titles"][0]["files"][0]["media"] is None
-    library.close_media_probes()
-    assert client.get("/api/catalog").json()["titles"][0]["files"][0]["media"] == metadata
-    assert calls == [one_movie, one_movie]
+    assert only_title(client)["files"][0]["media"] is None
+    catch_up()
+    assert only_title(client)["files"][0]["media"] == media_of(10.0)
+    assert probes.paths == [one_movie, one_movie]
 
 
-@pytest.mark.parametrize("failure", ["exit", "timeout", "json", "missing"])
-def test_media_failures_are_cached(client, one_movie, monkeypatch, failure):
-    monkeypatch.setattr(config, "TMDB_TOKEN", "")
-    calls = []
+@pytest.mark.parametrize(
+    "failure",
+    [subprocess.CalledProcessError(1, "ffprobe"), subprocess.TimeoutExpired("ffprobe", 20), ValueError("no JSON"), None],
+)
+def test_what_ffprobe_cannot_read_is_not_asked_again(client, one_movie, probes, failure):
+    def fail(path):
+        if failure:
+            raise failure
 
-    def probe(path, **kwargs):
-        calls.append(path)
-        if failure == "exit":
-            raise subprocess.CalledProcessError(1, "ffprobe")
-        if failure == "timeout":
-            raise subprocess.TimeoutExpired("ffprobe", 20)
-        if failure == "json":
-            raise ValueError("Invalid JSON")
-        return None
-
-    monkeypatch.setattr("media.probe", probe)
-    first = client.get("/api/catalog").json()
-    library.close_media_probes()
-    assert first["titles"][0]["files"][0]["media"] is None
-    assert client.get("/api/catalog").json() == first
-    assert calls == [one_movie]
+    probes.answer = fail
+    revision = events.revision
+    catch_up()
+    catch_up()
+    assert only_title(client)["files"][0]["media"] is None
+    assert probes.paths == [one_movie] and events.revision == revision
 
 
-def test_media_probes_are_bounded_deduplicated_and_do_not_delay_catalog(client, one_movie, monkeypatch):
-    monkeypatch.setattr(config, "TMDB_TOKEN", "")
+def test_without_ffprobe_nothing_is_held_against_the_file(client, one_movie, probes):
+    def missing(path):
+        raise FileNotFoundError("ffprobe")
+
+    probes.answer = missing
+    catch_up()
+    probes.answer = lambda path: media_of(10.0)
+    catch_up()
+    assert only_title(client)["files"][0]["media"] == media_of(10.0)
+
+
+def test_a_file_replaced_while_it_is_probed_is_asked_about_again(client, one_movie, probes):
+    def replaced(path):
+        path.write_bytes(b"replacement video")
+        return media_of(5.0)
+
+    probes.answer = replaced
+    catch_up()
+    assert only_title(client)["files"][0]["media"] is None
+    probes.answer = lambda path: media_of(10.0)
+    catch_up()
+    assert only_title(client)["files"][0]["media"] == media_of(10.0)
+
+
+def test_two_files_are_probed_at_a_time(client, one_movie, probes):
     for index in range(5):
         one_movie.with_name(f"Film{index}.mp4").write_bytes(b"movie")
-    release, started = threading.Event(), threading.Event()
-    calls, lock = [], threading.Lock()
+    running, most = set(), []
 
-    def probe(path, **kwargs):
-        with lock:
-            calls.append(path)
-            if len(calls) == config.MEDIA_PROBE_CONCURRENCY:
-                started.set()
-        assert release.wait(5)
-        return None
+    def slow(path):
+        running.add(path)
+        most.append(len(running))
+        time.sleep(0.02)
+        running.discard(path)
 
-    monkeypatch.setattr("media.probe", probe)
+    probes.answer = slow
+    folder = one_movie.with_name("Together")
+    folder.mkdir()
+    for path in list(one_movie.parent.glob("Film*")):
+        path.rename(folder / path.name)
+    catch_up()
+    assert len(probes.paths) == 6 and max(most) == config.MEDIA_PROBE_CONCURRENCY
+
+
+async def test_the_background_wakes_for_a_file_nobody_announced(one_movie, probes, monkeypatch):
+    told = asyncio.Queue()
+    monkeypatch.setattr("events.changed", told.put_nowait)
+    background = asyncio.create_task(library.keep_up())
     try:
-        with ThreadPoolExecutor(max_workers=1) as requests:
-            first = requests.submit(client.get, "/api/catalog").result(timeout=2).json()
-            assert started.wait(1)
-            assert requests.submit(client.get, "/api/catalog").result(timeout=2).json() == first
-            assert len(calls) == config.MEDIA_PROBE_CONCURRENCY
-            assert len(library._pending_probes) == 6
+        async with asyncio.timeout(5):
+            assert await told.get() == "catalog"
+            # Copied in by hand; whoever reads the catalog next notices.
+            (one_movie.parent / "Copied.2021.mkv").write_bytes(b"copied")
+            await library.catalog("test phone")
+            assert await told.get() == "catalog"
     finally:
-        release.set()
-        library.close_media_probes()
-    assert len(calls) == len(set(calls))
-
-
-def test_file_replaced_during_probe_is_not_cached(client, one_movie, monkeypatch):
-    monkeypatch.setattr(config, "TMDB_TOKEN", "")
-    release, started = threading.Event(), threading.Event()
-
-    def probe(path, **kwargs):
-        started.set()
-        assert release.wait(5)
-        return {"duration": 10.0, "video": None, "audio": [], "subtitles": []}
-
-    monkeypatch.setattr("media.probe", probe)
-    try:
-        assert client.get("/api/catalog").json()["titles"][0]["files"][0]["media"] is None
-        assert started.wait(1)
-        one_movie.write_bytes(b"replacement video")
-    finally:
-        release.set()
-        library.close_media_probes()
-    with library.database() as db:
-        assert db.execute("SELECT * FROM media").fetchall() == []
-    assert client.get("/api/catalog").json()["titles"][0]["files"][0]["media"] is None
-    library.close_media_probes()
-    assert client.get("/api/catalog").json()["titles"][0]["files"][0]["media"]["duration"] == 10.0
-
-
-def test_completed_probe_is_not_requeued_from_a_stale_scan(client, one_movie, monkeypatch):
-    monkeypatch.setattr(config, "TMDB_TOKEN", "")
-    calls = []
-
-    def probe(path, **kwargs):
-        calls.append(path)
-        return None
-
-    monkeypatch.setattr("media.probe", probe)
-    client.get("/api/catalog")
-    library.close_media_probes()
-    stat = one_movie.stat()
-    library._queue_probe(one_movie, stat.st_size, stat.st_mtime_ns)
-    assert library._probe_executor is None
-    assert calls == [one_movie]
-
-
-def test_background_probe_keeps_its_database_destination(client, one_movie, monkeypatch, tmp_path):
-    monkeypatch.setattr(config, "TMDB_TOKEN", "")
-    destination = config.DATA_DIR
-    release, started = threading.Event(), threading.Event()
-
-    def probe(path, **kwargs):
-        started.set()
-        assert release.wait(5)
-        return None
-
-    monkeypatch.setattr("media.probe", probe)
-    try:
-        client.get("/api/catalog")
-        assert started.wait(1)
-        monkeypatch.setattr(config, "DATA_DIR", tmp_path / "another-data-dir")
-    finally:
-        release.set()
-        library.close_media_probes()
-    with library.database(destination) as db:
-        assert db.execute("SELECT path FROM media").fetchone()["path"] == str(one_movie)
-    assert not config.DATA_DIR.exists()
+        background.cancel()
+    assert [path.name for path in probes.paths] == ["Film.2020.mkv", "Copied.2021.mkv"]
 
 
 @pytest.mark.parametrize("kind", ["logo", "profile", "still"])
@@ -1297,12 +1624,13 @@ def test_new_art_failures_are_retried_from_cached_metadata(client, one_movie, ht
     else:
         httpx_mock.add_response(json={})
         httpx_mock.add_response(json={"episodes": [{"episode_number": 1, "still_path": "/episode.jpg"}]})
-        image_url = "https://image.tmdb.org/t/p/w300/episode.jpg"
+        image_url = "https://image.tmdb.org/t/p/w1280/episode.jpg"
     httpx_mock.add_response(url=image_url, status_code=503)
     httpx_mock.add_response(url=image_url, content=b"recovered image")
 
     def available():
-        title = client.get("/api/catalog").json()["titles"][0]
+        catch_up()
+        title = only_title(client)
         if kind == "still":
             return title["files"][0]["still"]
         if kind == "profile":
@@ -1318,34 +1646,13 @@ def test_new_art_failures_are_retried_from_cached_metadata(client, one_movie, ht
     assert len(httpx_mock.get_requests()) == (5 if kind == "still" else 4)
 
 
-def test_locks_and_hiding_go_and_the_records_stay(client, watch_dir):
-    config.DATA_DIR.mkdir()
-    movie = watch_dir.root / "Movie.2020.mkv"
-    # The tables as they were while a shelf could be locked and hidden.
-    with sqlite3.connect(config.DATA_DIR / "library.db") as db:
-        db.executescript("""
-            CREATE TABLE progress (
-                person TEXT, path TEXT, position REAL NOT NULL, duration REAL NOT NULL, updated INTEGER NOT NULL,
-                PRIMARY KEY (person, path)
-            );
-            CREATE TABLE shelf (
-                person TEXT, title_id TEXT, added INTEGER NOT NULL, access TEXT NOT NULL DEFAULT 'open',
-                PRIMARY KEY (person, title_id)
-            );
-            CREATE TABLE shelf_access (person TEXT PRIMARY KEY, access TEXT NOT NULL);
-            CREATE TABLE together (title_id TEXT PRIMARY KEY);
-            INSERT INTO shelf VALUES ('test phone', 'Movie.2020.mkv', 900, 'hidden'),
-                ('test phone', 'Unseen.2021.mkv', 901, 'open');
-            INSERT INTO shelf_access VALUES ('test phone', 'locked');
-        """)
-        db.execute("INSERT INTO progress VALUES ('test phone', ?, 100, 100, 1001)", (str(movie),))
-    for _ in range(2):
-        catalog = client.get("/api/catalog").json()
-        assert standing(catalog) == {"want": ["Unseen.2021.mkv"], "watching": [], "watched": ["Movie.2020.mkv"]}
-    with sqlite3.connect(config.DATA_DIR / "library.db") as db:
-        assert [row[1] for row in db.execute("PRAGMA table_info(shelf)")] == ["person", "title_id", "added"]
-        tables = {name for (name,) in db.execute("SELECT name FROM sqlite_master WHERE type = 'table'")}
-        assert not tables & {"shelf_access", "together"}
+def test_the_tables_are_seen_to_once(client, one_movie, monkeypatch):
+    prepared = []
+    prepare = store._prepare
+    monkeypatch.setattr("store._prepare", lambda path: prepared.append(path) or prepare(path))
+    for _ in range(3):
+        client.get("/api/catalog")
+    assert prepared == [config.DATA_DIR / "library.db"]
 
 
 @pytest.fixture
@@ -1365,10 +1672,11 @@ def wrong_match(client, one_movie, httpx_mock):
             url=re.compile(r"https://api.themoviedb.org/3/movie/42\?"),
             json={"title": "Wrong Film", "release_date": "2020-01-01", "poster_path": "/wrong.jpg"},
         )
-        httpx_mock.add_response(url="https://image.tmdb.org/t/p/w500/wrong.jpg", content=b"wrong poster")
 
     add()
-    title = client.get("/api/catalog").json()["titles"][0]
+    httpx_mock.add_response(url="https://image.tmdb.org/t/p/w500/wrong.jpg", content=b"wrong poster")
+    catch_up()
+    title = only_title(client)
     assert (title["tmdbId"], title["title"], title["matched"]) == (42, "Wrong Film", "auto")
     return SimpleNamespace(id=one_movie.name, path=one_movie, auto=add)
 
@@ -1390,7 +1698,7 @@ def test_search_returns_ten_candidates_and_their_posters(client, wrong_match, ht
     )
     for index in range(0, 10, 2):
         httpx_mock.add_response(
-            url=f"https://image.tmdb.org/t/p/w185/candidate{index}.jpg", content=f"candidate{index}".encode()
+            url=f"https://image.tmdb.org/t/p/w342/candidate{index}.jpg", content=f"candidate{index}".encode()
         )
     response = client.get("/api/catalog/search", params={"id": wrong_match.id})
     assert response.status_code == 200
@@ -1411,8 +1719,6 @@ def test_search_returns_ten_candidates_and_their_posters(client, wrong_match, ht
 
     first = poster(100)
     assert first.status_code == 200 and first.content == b"candidate0" and first.headers["content-type"] == "image/jpeg"
-    # A cached file alone never serves a poster the latest search did not return.
-    tmdb.art_path(wrong_match.id, "candidate", tmdb_id=110).write_bytes(b"outside the results")
     for tmdb_id in (101, 110, 42):
         assert poster(tmdb_id).status_code == 404
     assert client.get("/api/catalog/poster", params={"id": "Other.mkv", "tmdbId": 100}).status_code == 404
@@ -1421,12 +1727,12 @@ def test_search_returns_ten_candidates_and_their_posters(client, wrong_match, ht
         url="https://api.themoviedb.org/3/search/movie?query=Film+Again&language=en-US",
         json={"results": [results[2], {"id": 200, "title": "Fresh", "poster_path": "/fresh.jpg"}]},
     )
-    httpx_mock.add_response(url="https://image.tmdb.org/t/p/w185/fresh.jpg", content=b"fresh")
+    httpx_mock.add_response(url="https://image.tmdb.org/t/p/w342/fresh.jpg", content=b"fresh")
     second = client.get("/api/catalog/search", params={"id": wrong_match.id, "query": " Film Again "}).json()
     assert [(candidate["tmdbId"], candidate["poster"]) for candidate in second] == [(102, True), (200, True)]
     assert poster(102).content == b"candidate2" and poster(200).content == b"fresh"
+    # The latest search decides which posters are served.
     assert poster(100).status_code == 404
-    assert not tmdb.art_path(wrong_match.id, "candidate", tmdb_id=100).exists()
     # Search and posters never touch the title's match.
     assert client.get("/api/catalog").json()["titles"][0]["matched"] == "auto"
     assert len(httpx_mock.get_requests()) == 3 + 1 + 5 + 1 + 1
@@ -1472,6 +1778,7 @@ def test_manual_match_outlives_rescans_and_restarts(client, wrong_match, httpx_m
     assert title["crew"] == [{"personId": 510, "name": "Tim Burton", "job": "Director", "profile": True}]
     assert client.get("/api/art", params={"id": wrong_match.id, "kind": "poster"}).content == b"right poster"
     count = len(httpx_mock.get_requests())
+    catch_up()
     assert client.get("/api/catalog").json()["titles"] == [title]
 
     hidden = wrong_match.path.with_name(".hidden.mkv")
@@ -1481,12 +1788,14 @@ def test_manual_match_outlives_rescans_and_restarts(client, wrong_match, httpx_m
     assert client.get("/api/catalog").json()["titles"] == [title]
 
     library._title_locks.clear()
+    catch_up()
     restarted = TestClient(app, base_url=INTERLACE, client=PHONE, headers={"Authorization": f"Bearer {DEVICE_KEY}"})
     assert restarted.get("/api/catalog").json()["titles"] == [title]
     assert len(httpx_mock.get_requests()) == count
     with sqlite3.connect(config.DATA_DIR / "library.db") as db:
         assert db.execute("SELECT tmdb_id, manual FROM matches").fetchall() == [(7, 1)]
 
+    # The automatic match is looked up again; its poster is still here.
     wrong_match.auto()
     response = client.request("DELETE", "/api/catalog/match", json={"id": wrong_match.id})
     assert response.status_code == 200
@@ -1494,7 +1803,6 @@ def test_manual_match_outlives_rescans_and_restarts(client, wrong_match, httpx_m
     assert (title["tmdbId"], title["title"], title["matched"], title["crew"]) == (42, "Wrong Film", "auto", [])
     assert client.get("/api/art", params={"id": wrong_match.id, "kind": "poster"}).content == b"wrong poster"
     assert client.get("/api/art", params={"id": wrong_match.id, "kind": "profile", "person": 510}).status_code == 404
-    assert client.get("/api/catalog").json()["titles"] == [title]
     # Dropping a match that is already automatic changes nothing.
     count = len(httpx_mock.get_requests())
     assert client.request("DELETE", "/api/catalog/match", json={"id": wrong_match.id}).json()["titles"] == [title]

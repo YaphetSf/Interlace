@@ -32,7 +32,8 @@ import Testing
 
 @Test func catalogFixtureDecodesEveryField() throws {
     let catalog = try decodeFixture("catalog", as: CatalogResponse.self)
-    #expect(catalog.titles.count == 3)
+    #expect(catalog.titles.count == 3 && catalog.revision == 1763600000000)
+    #expect(catalog.disk == CatalogDisk(free: 324000000000, total: 490000000000))
     let movie = catalog.titles[0]
     #expect(movie.id == "Unmatched.1080p.mkv" && movie.kind == .movie && movie.title == "Unmatched")
     #expect(movie.year == nil && movie.overview == nil && movie.tmdbId == nil && movie.matched == nil)
@@ -47,7 +48,8 @@ import Testing
     #expect(movieFile.name == "Unmatched.1080p.mkv" && movieFile.size == 8589934592)
     #expect(movieFile.season == nil && movieFile.episode == nil && movieFile.episodeTitle == nil)
     #expect(movieFile.episodeOverview == nil && movieFile.airDate == nil && movieFile.runtime == nil)
-    #expect(!movieFile.still && movieFile.media == nil)
+    #expect(!movieFile.still && !movieFile.strip && movieFile.media == nil)
+    #expect(movieFile.download == nil && !movieFile.extra)
     #expect(movieFile.subtitles.isEmpty && movieFile.progress.isEmpty)
 
     let show = catalog.titles[1]
@@ -74,7 +76,7 @@ import Testing
     #expect(episode.season == 2 && episode.episode == 1 && episode.episodeTitle == "The Dundies")
     #expect(episode.lastEpisode == nil && movieFile.lastEpisode == nil)
     #expect(episode.episodeOverview == "Michael hosts the annual office awards at a local restaurant.")
-    #expect(episode.airDate == "2005-09-20" && episode.runtime == 22 && episode.still)
+    #expect(episode.airDate == "2005-09-20" && episode.runtime == 22 && episode.still && episode.strip)
     let media = try #require(episode.media)
     #expect(media.duration == 1318.4)
     #expect(media.video.codec == "hevc" && media.video.width == 1920 && media.video.height == 1080)
@@ -100,7 +102,7 @@ import Testing
     #expect(nextEpisode.name == nextName && nextEpisode.size == 735051776)
     #expect(nextEpisode.season == 2 && nextEpisode.episode == 2 && nextEpisode.episodeTitle == nil)
     #expect(nextEpisode.episodeOverview == nil && nextEpisode.airDate == nil && nextEpisode.runtime == nil)
-    #expect(!nextEpisode.still && nextEpisode.media == nil)
+    #expect(!nextEpisode.still && nextEpisode.media == nil && nextEpisode.download == 0.4)
     #expect(nextEpisode.subtitles.isEmpty && nextEpisode.progress.isEmpty)
     #expect(show.people == [
         CatalogStanding(person: "ding", state: .watching, since: 1763337600, next: episodePath),

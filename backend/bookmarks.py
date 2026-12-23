@@ -149,6 +149,24 @@ def clear(person: str, paths: Sequence[str]) -> None:
         db.executemany("DELETE FROM progress WHERE person = ? AND path = ?", [(person, path) for path in paths])
 
 
+def finish(person: str, title: str, durations: dict[str, float]) -> None:
+    """Puts a person at the end of these files of a title, each with its duration, which makes the title theirs."""
+    now = int(time.time())
+    with database() as db:
+        db.execute("INSERT OR IGNORE INTO shelf (person, title_id, added) VALUES (?, ?, ?)", (person, title, now))
+        db.executemany(
+            "INSERT OR REPLACE INTO progress (person, path, position, duration, updated) VALUES (?, ?, ?, ?, ?)",
+            [(person, path, duration, duration, now) for path, duration in durations.items()],
+        )
+
+
+def forget(paths: Sequence[str]) -> None:
+    """Forgets everyone's places in files that go, and their subtitles for them."""
+    with database() as db:
+        for table in ("progress", "subtitle_choices"):
+            db.executemany(f"DELETE FROM {table} WHERE path = ?", [(path,) for path in paths])
+
+
 def delete_title(title: dict, records: Records) -> None:
     """Forgets a title whose files go, except that everyone who had finished it had."""
     finished = [
@@ -156,13 +174,11 @@ def delete_title(title: dict, records: Records) -> None:
         for person, owned in records.owned.items()
         if title["id"] in owned and (stands := standing(person, title, records))["state"] == "watched"
     ]
-    paths = [(file["path"],) for file in title["files"]]
+    forget([file["path"] for file in title["files"]])
     with database() as db:
         db.executemany(
             "INSERT OR REPLACE INTO watched (person, title_id, kind, added, watched) VALUES (?, ?, ?, ?, ?)", finished
         )
-        for table in ("progress", "subtitle_choices"):
-            db.executemany(f"DELETE FROM {table} WHERE path = ?", paths)
         db.execute("DELETE FROM company WHERE title_id = ?", (title["id"],))
         db.execute(
             "DELETE FROM shelf WHERE title_id = ? AND person NOT IN (SELECT person FROM watched WHERE title_id = ?)",
@@ -171,8 +187,8 @@ def delete_title(title: dict, records: Records) -> None:
 
 
 def standing(person: str, title: dict, records: Records) -> dict:
-    """How far a person is with a title: wanted, being watched or watched, since when, and the file to go on
-    with. The state is None for a title that is not theirs."""
+    """How far a person is with a title: wanted, being watched or watched, since when, and the file to go on with,
+    None while it has not arrived. The state is None for a title that is not theirs."""
     owned = records.owned.get(person, {}).get(title["id"])
     gone = records.gone.get(person, {}).get(title["id"])
     if owned is None or not title["files"] and gone is None:
@@ -180,23 +196,24 @@ def standing(person: str, title: dict, records: Records) -> dict:
     if not title["files"]:
         return {"person": person, "state": "watched", "since": int(gone["watched"]), "next": None}
     marks = records.progress.get(person, {})
-    # A show's extras count for nothing.
-    paths = [file["path"] for file in title["files"] if title["kind"] == "movie" or file["episode"] is not None]
-    played = [path for path in paths if path in marks]
+    # A title's extras count for nothing.
+    files = {file["path"]: file for file in title["files"] if not file["extra"]}
+    order = list(files)
+    played = [path for path in order if path in marks]
     if not played:
-        return {"person": person, "state": "want", "since": owned, "next": paths[0]}
-    last = max(played, key=lambda path: (marks[path]["updated"], marks[path]["order"]))
-    # The file played last, then those after it, then any passed over before it.
-    index = paths.index(last)
-    following = next(
-        (path for path in paths[index:] + paths[:index] if not (path in marks and marks[path]["finished"])), None
-    )
-    return {
-        "person": person,
-        "state": "watching" if following else "watched",
-        "since": marks[last]["updated"],
-        "next": following or paths[0],
-    }
+        state, since = "want", owned
+    else:
+        last = max(played, key=lambda path: (marks[path]["updated"], marks[path]["order"]))
+        # The file played last, then those after it, then any passed over before it.
+        index = order.index(last)
+        unfinished = [
+            path for path in order[index:] + order[:index] if not (path in marks and marks[path]["finished"])
+        ]
+        state, since = "watching" if unfinished else "watched", marks[last]["updated"]
+        order = unfinished or order
+    # What comes next can still be on its way.
+    whole = files[order[0]]["download"] is None
+    return {"person": person, "state": state, "since": since, "next": order[0] if whole else None}
 
 
 def subtitle_choice(person: str, path: Path) -> dict:

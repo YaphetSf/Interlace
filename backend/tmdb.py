@@ -1,6 +1,5 @@
 """TMDB requests and on-disk artwork; persistence belongs to the library."""
 
-import hashlib
 import os
 import re
 import tempfile
@@ -17,8 +16,8 @@ WIDTHS = {
     "backdrop": "w1280",
     "logo": "w500",
     "profile": "w185",
-    "still": "w300",
-    "candidate": "w185",
+    "still": "w1280",
+    "candidate": "w342",
 }
 
 
@@ -32,27 +31,47 @@ def client() -> httpx.AsyncClient:
 async def search(client: httpx.AsyncClient, kind: str, query: str, year: int | None = None) -> list[dict]:
     endpoint = "tv" if kind == "show" else "movie"
     params = {"query": query, "language": config.TMDB_LANGUAGE}
-    if kind == "movie" and year is not None:
-        params["year"] = str(year)
+    if year is not None:
+        params["first_air_date_year" if kind == "show" else "year"] = str(year)
     response = await client.get(f"{API_URL}/search/{endpoint}", params=params)
     response.raise_for_status()
     return response.json()["results"]
 
 
 async def best_match(client: httpx.AsyncClient, kind: str, title: str, year: int | None) -> dict | None:
-    results = await search(client, kind, title, year)
-    if not results and kind == "show" and re.search(r" (?:US|UK)$", title, re.IGNORECASE):
-        results = await search(client, kind, title.rsplit(" ", 1)[0], year)
-    return results[0] if results else None
+    if kind == "movie":
+        results = await search(client, kind, title, year)
+        return results[0] if results else None
+    # The year in a show's name may be its season's, and TMDB leaves a country out of a name.
+    country = re.sub(r" (?:US|UK)$", "", title, flags=re.IGNORECASE)
+    for query, first_aired in dict.fromkeys(((title, year), (title, None), (country, year), (country, None))):
+        if results := await search(client, kind, query, first_aired):
+            return results[0]
+    return None
 
 
-async def season(client: httpx.AsyncClient, tmdb_id: int, number: int) -> list[dict]:
+async def season(client: httpx.AsyncClient, tmdb_id: int, number: int) -> dict:
+    """A season with its episodes and its own cast; empty when TMDB has no such season."""
     response = await client.get(
         f"{API_URL}/tv/{tmdb_id}/season/{number}",
-        params={"language": config.TMDB_LANGUAGE},
+        params={"language": config.TMDB_LANGUAGE, "append_to_response": "credits"},
     )
+    if response.status_code == 404:
+        return {}
     response.raise_for_status()
-    return response.json()["episodes"]
+    return response.json()
+
+
+def as_season(show: dict, season: dict) -> dict:
+    """A show's details with what is the season's own over them: its poster, overview, first air date and cast."""
+    credits = season.get("credits") or {}
+    own = {
+        "poster_path": season.get("poster_path"),
+        "overview": season.get("overview"),
+        "first_air_date": season.get("air_date"),
+        "credits": credits if credits.get("cast") else None,
+    }
+    return show | {key: value for key, value in own.items() if value}
 
 
 async def details(client: httpx.AsyncClient, kind: str, tmdb_id: int) -> dict:
@@ -118,47 +137,25 @@ def _person(person: dict, **role) -> dict:
     return {"personId": person["id"], "name": person["name"], **role, "profile_path": person.get("profile_path")}
 
 
-def _digest(title_id: str) -> str:
-    return hashlib.sha256(title_id.encode()).hexdigest()
+def art_path(kind: str, source: str) -> Path:
+    """Where an image is kept. TMDB's own name and the width make the file's, so another match, season or width is
+    another file."""
+    return config.DATA_DIR / "art" / f"{WIDTHS[kind]}-{Path(source).name}"
 
 
-def art_path(
-    title_id: str,
-    kind: str,
-    *,
-    person: int | None = None,
-    season: int | None = None,
-    episode: int | None = None,
-    tmdb_id: int | None = None,
-) -> Path:
-    suffix = {"profile": f"-{person}", "still": f"-{season}-{episode}", "candidate": f"-{tmdb_id}"}.get(kind, "")
-    extension = "png" if kind == "logo" else "jpg"
-    return config.DATA_DIR / "art" / f"{_digest(title_id)}-{kind}{suffix}.{extension}"
+def art(kind: str, source: str | None) -> Path | None:
+    """The image, once it has been fetched."""
+    path = art_path(kind, source) if source else None
+    return path if path and path.is_file() else None
 
 
-def forget_art(title_id: str) -> None:
-    """Drop a title's images so its next enrichment fetches the new match's; search candidates stay."""
-    candidates = f"{_digest(title_id)}-candidate-"
-    for path in (config.DATA_DIR / "art").glob(f"{_digest(title_id)}-*"):
-        if not path.name.startswith(candidates):
-            path.unlink(missing_ok=True)
-
-
-def prune_candidates(title_id: str, keep: set[int]) -> None:
-    for path in (config.DATA_DIR / "art").glob(f"{_digest(title_id)}-candidate-*.jpg"):
-        if path.stem.rsplit("-", 1)[1] not in {str(tmdb_id) for tmdb_id in keep}:
-            path.unlink(missing_ok=True)
-
-
-async def cache_image(client: httpx.AsyncClient, title_id: str, kind: str, source: str, **identity) -> None:
-    target = art_path(title_id, kind, **identity)
-    if target.is_file():
-        return
+async def fetch_art(client: httpx.AsyncClient, kind: str, source: str) -> None:
+    target = art_path(kind, source)
     response = await client.get(f"{IMAGE_URL}/{WIDTHS[kind]}{source}")
     response.raise_for_status()
     target.parent.mkdir(parents=True, exist_ok=True)
     # Replace atomically so a simultaneous art request cannot see a partial image.
-    with tempfile.NamedTemporaryFile(dir=target.parent, delete=False) as temporary:
+    with tempfile.NamedTemporaryFile(dir=target.parent, prefix=".", delete=False) as temporary:
         temporary_path = Path(temporary.name)
         try:
             temporary.write(response.content)

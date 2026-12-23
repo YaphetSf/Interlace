@@ -6,12 +6,14 @@ device key.
 
 import sqlite3
 import threading
-from contextlib import contextmanager
+from contextlib import closing, contextmanager
 from pathlib import Path
 
 import config
 
 _schema_lock = threading.Lock()
+# The databases whose tables have been seen to.
+_prepared: set[Path] = set()
 
 _SCHEMA = (
     """CREATE TABLE IF NOT EXISTS matches (
@@ -22,8 +24,9 @@ _SCHEMA = (
     """CREATE TABLE IF NOT EXISTS candidates (
         title_id TEXT, tmdb_id INTEGER, poster_path TEXT, PRIMARY KEY (title_id, tmdb_id)
     )""",
+    # When TMDB was last asked about a season.
     """CREATE TABLE IF NOT EXISTS seasons (
-        tmdb_id INTEGER, season INTEGER, enriched INTEGER NOT NULL DEFAULT 0, PRIMARY KEY (tmdb_id, season)
+        tmdb_id INTEGER, season INTEGER, fetched REAL, PRIMARY KEY (tmdb_id, season)
     )""",
     """CREATE TABLE IF NOT EXISTS episodes (
         tmdb_id INTEGER, season INTEGER, episode INTEGER, title TEXT,
@@ -58,30 +61,26 @@ _SCHEMA = (
 )
 
 
-def _unlock(connection: sqlite3.Connection) -> None:
-    """Drops what a shelf could be locked and hidden with, and what watching together was before sittings."""
-    columns = {row["name"] for row in connection.execute("PRAGMA table_info(shelf)")}
-    if "access" not in columns:
-        return
-    connection.execute("BEGIN IMMEDIATE")
-    connection.execute("ALTER TABLE shelf DROP COLUMN access")
-    connection.execute("DROP TABLE shelf_access")
-    connection.execute("DROP TABLE together")
-    connection.execute("ALTER TABLE progress ADD COLUMN sitting TEXT")
-    connection.execute("COMMIT")
+def _prepare(path: Path) -> None:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    with closing(sqlite3.connect(path, timeout=10)) as connection, connection:
+        for statement in _SCHEMA:
+            connection.execute(statement)
+        # Can go once the media box's own database has the column.
+        if "fetched" not in {column[1] for column in connection.execute("PRAGMA table_info(seasons)")}:
+            connection.execute("ALTER TABLE seasons ADD COLUMN fetched REAL")
 
 
 @contextmanager
-def database(data_dir: Path | None = None):
-    data_dir = data_dir if data_dir is not None else config.DATA_DIR
-    data_dir.mkdir(parents=True, exist_ok=True)
-    connection = sqlite3.connect(data_dir / "library.db", timeout=10)
+def database():
+    path = config.DATA_DIR / "library.db"
+    with _schema_lock:
+        if path not in _prepared:
+            _prepare(path)
+            _prepared.add(path)
+    connection = sqlite3.connect(path, timeout=10)
     connection.row_factory = sqlite3.Row
     try:
-        with _schema_lock:
-            _unlock(connection)
-            for statement in _SCHEMA:
-                connection.execute(statement)
         with connection:
             yield connection
     finally:

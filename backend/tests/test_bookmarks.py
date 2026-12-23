@@ -7,7 +7,6 @@ from fastapi.testclient import TestClient
 
 import bookmarks
 import config
-import library
 from app import app
 
 from .conftest import INTERLACE, PHONE, write_registry
@@ -36,8 +35,7 @@ def home(monkeypatch, tmp_path, device_registry):
         [("his", "ding", True), ("hers", "sienna", False), ("machine", "m4p-llmusage", True)],
         {"ding": "Ding", "sienna": "Tianyi"},
     )
-    yield SimpleNamespace(ding=phone("his"), tianyi=phone("hers"), machine=phone("machine"), root=root.resolve())
-    library.close_media_probes()
+    return SimpleNamespace(ding=phone("his"), tianyi=phone("hers"), machine=phone("machine"), root=root.resolve())
 
 
 def watch(who, path, position, people=(), sitting="one"):

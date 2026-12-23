@@ -143,6 +143,18 @@ public struct InterlaceClient: Sendable {
         try await send(json("/api/catalog/watched", method: .delete, body: TitleRequest(id: titleID)))
     }
 
+    /// Has the person go on from this file: everything before it in its title is watched, it and what follows is not.
+    @discardableResult
+    public func goOn(from path: String) async throws -> CatalogResponse {
+        try await send(json("/api/catalog/place", body: PathRequest(path: path)))
+    }
+
+    /// Deletes a file with its subtitles; a title's last one takes the title along, as `deleteTitle` does.
+    @discardableResult
+    public func deleteFile(path: String) async throws -> CatalogResponse {
+        try await send(json("/api/catalog/file", method: .delete, body: PathRequest(path: path)))
+    }
+
     /// Deletes a title's files; it stays in the catalog for everyone who had finished it.
     @discardableResult
     public func deleteTitle(titleID: String) async throws -> CatalogResponse {

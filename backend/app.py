@@ -17,10 +17,12 @@ from fastapi import APIRouter, Depends, FastAPI, File, Form, HTTPException, Quer
 from fastapi.responses import FileResponse, JSONResponse, Response, StreamingResponse
 from pydantic import BaseModel, Field
 from starlette.concurrency import run_in_threadpool
+from starlette.middleware.gzip import GZipMiddleware
 
 import auth
 import bookmarks
 import config
+import events
 import library as catalog_library
 from aria2_client import Aria2
 from auth import Device, require_device
@@ -92,15 +94,20 @@ def configure_upload_temp_dir():
 async def lifespan(app: FastAPI):
     configure_upload_temp_dir()
     logger.info("starting interlace, version=%s", config.INTERLACE_VERSION)
+    background = [asyncio.create_task(catalog_library.keep_up())]
     yield
     logger.info("shutting down interlace")
-    await run_in_threadpool(catalog_library.close_media_probes)
+    for task in background:
+        task.cancel()
+    await asyncio.gather(*background, return_exceptions=True)
     await tv_progress.close()
     await aria2.close()
     await kodi.close()
 
 
 app = FastAPI(title="Interlace API", lifespan=lifespan, docs_url=None, redoc_url=None, openapi_url=None)
+# It leaves ranges, films, pictures and event streams alone.
+app.add_middleware(GZipMiddleware, minimum_size=1024)
 api = APIRouter(dependencies=[Depends(require_device)])
 
 
@@ -141,7 +148,7 @@ async def not_found(request: Request, error: catalog_library.NotFound):
 @app.exception_handler(catalog_library.TMDBError)
 async def tmdb_failed(request: Request, error: catalog_library.TMDBError):
     logger.warning("TMDB matching failed: %s", error)
-    return JSONResponse({"detail": f"tmdb: {error}"}, 502)
+    return JSONResponse({"detail": "TMDB didn't answer"}, 502)
 
 
 def library_path(path: str, *, allow_root: bool = False) -> Path:
@@ -156,6 +163,13 @@ def library_video(path: str) -> Path:
     target = library_path(path)
     if target.suffix.lower() not in VIDEO_EXT or not target.is_file():
         raise HTTPException(404, "Video not found")
+    return target
+
+
+def whole_video(path: str) -> Path:
+    target = library_video(path)
+    if catalog_library.arrived(target) is not None:
+        raise HTTPException(409, "Still downloading")
     return target
 
 
@@ -184,7 +198,7 @@ class StreamIn(BaseModel):
     quality: str = "1080p"
 
 
-class DeleteIn(BaseModel):
+class PathIn(BaseModel):
     path: str
 
 
@@ -467,6 +481,7 @@ def upload_file(path: str = Form(""), file: UploadFile = File(...)):
         target_path.parent.mkdir(parents=True, exist_ok=True)
         with target_path.open("wb") as buffer:
             shutil.copyfileobj(file.file, buffer)
+        events.changed("catalog")
         return {"ok": True, "filename": str(target_path.relative_to(root))}
     except HTTPException:
         raise
@@ -652,7 +667,7 @@ async def library(path: str = ""):
 
 
 @api.delete("/api/library")
-async def delete_library_item(body: DeleteIn, person: Person):
+async def delete_library_item(body: PathIn, person: Person):
     target_path = library_path(body.path)
     try:
         if not target_path.exists():
@@ -667,6 +682,7 @@ async def delete_library_item(body: DeleteIn, person: Person):
         raise
     except Exception as e:
         raise HTTPException(status_code=500, detail=str(e))
+    events.changed("catalog")
     return await catalog_library.catalog(person)
 
 
@@ -693,7 +709,7 @@ def art(
 
 def tmdb_configured():
     if not config.TMDB_TOKEN:
-        raise HTTPException(503, "TMDB_TOKEN is not set")
+        raise HTTPException(503, "TMDB isn't set up")
 
 
 @api.get("/api/catalog/search", dependencies=[Depends(tmdb_configured)])
@@ -712,18 +728,21 @@ def catalog_poster(id: str, tmdb_id: int = Query(alias="tmdbId")):
 @api.post("/api/catalog/match", dependencies=[Depends(tmdb_configured)])
 async def catalog_match(body: MatchIn, person: Person):
     await catalog_library.set_match(body.id, body.tmdb_id)
+    events.changed("catalog")
     return await catalog_library.catalog(person)
 
 
 @api.delete("/api/catalog/match", dependencies=[Depends(tmdb_configured)])
 async def catalog_unmatch(body: TitleIn, person: Person):
     await catalog_library.drop_match(body.id)
+    events.changed("catalog")
     return await catalog_library.catalog(person)
 
 
 async def changed(person: str, change, *args) -> dict:
     """Runs a change and answers with the catalog after it."""
     await run_in_threadpool(change, *args)
+    events.changed("catalog")
     return await catalog_library.catalog(person)
 
 
@@ -737,12 +756,27 @@ async def catalog_unwatched(body: TitleIn, person: Person):
     return await changed(person, catalog_library.mark_unwatched, person, body.id)
 
 
+@api.post("/api/catalog/place")
+async def catalog_place(body: PathIn, person: Person):
+    return await changed(person, catalog_library.go_on, person, library_video(body.path))
+
+
 @api.delete("/api/catalog/title")
 async def catalog_delete(body: TitleIn, person: Person):
+    return await deleted(person, catalog_library.delete_title, body.id)
+
+
+@api.delete("/api/catalog/file")
+async def catalog_delete_file(body: PathIn, person: Person):
+    return await deleted(person, catalog_library.delete_file, library_video(body.path))
+
+
+async def deleted(person: str, delete, what) -> dict:
     try:
-        return await changed(person, catalog_library.delete_title, body.id)
-    except OSError as e:
-        raise HTTPException(500, str(e))
+        return await changed(person, delete, what)
+    except OSError as error:
+        logger.warning("Deleting %s failed: %s", what, error)
+        raise HTTPException(500, "The files could not be deleted") from error
 
 
 @api.post("/api/bookmark")
@@ -767,6 +801,9 @@ def library_file(path: str):
         raise HTTPException(404, "File not found")
     media_type = {
         ".mkv": "video/x-matroska",
+        # Linux takes the first for a translation file, and knows nothing of the second.
+        ".ts": "video/mp2t",
+        ".m2ts": "video/mp2t",
         ".srt": "application/x-subrip",
         ".ass": "text/x-ssa",
         ".ssa": "text/x-ssa",
@@ -803,7 +840,7 @@ def save_subtitle_choice(body: SubtitleChoiceIn, person: Person):
 @api.post("/api/play")
 async def play(body: PlayIn, person: Person):
     """Plays a video on the TV and keeps the bookmarks of whoever is watching."""
-    video = library_video(body.path)
+    video = whole_video(body.path)
     people = (
         viewers(body.people, person)
         if body.people

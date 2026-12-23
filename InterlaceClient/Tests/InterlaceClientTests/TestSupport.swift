@@ -53,7 +53,7 @@ actor RecordingTransport: FileUploadTransport {
         case (.post, "/api/downloads"), (.post, "/api/downloads/torrent"): name = "download"
         case (.get, "/api/library"): name = "library"
         case (.get, "/api/catalog"), (_, "/api/catalog/match"), (_, "/api/catalog/watched"), (_, "/api/catalog/title"),
-             (.delete, "/api/library"), (_, "/api/bookmark"):
+             (_, "/api/catalog/place"), (_, "/api/catalog/file"), (.delete, "/api/library"), (_, "/api/bookmark"):
             name = "catalog"
         case (.get, "/api/catalog/search"): name = "catalog-search"
         case (.get, "/api/progress"): name = "progress"
