@@ -252,11 +252,12 @@ An error is `{"detail": "<a sentence for a person>"}`; only a malformed request 
 ```
 
 A download leaves the list when it is whole, also while aria2 still seeds it. What a magnet link stands for is looked
-up first, and until that is known it is not listed.
+up first. Until that is known the link itself is listed as `waiting`, with nothing to count; then its download takes its
+place, under another `gid`.
 
 | Field | Rule |
 |---|---|
-| `titleId`, `title`, `season` | the title it brings, by the catalog's `id`, `title` and `season`; the catalog holds it once a file of it is on disk. `titleId` and `season` are null and `title` is `name` when there is no video in it, or as long as a link's server has not answered |
+| `titleId`, `title`, `season` | the title it brings, by the catalog's `id`, `title` and `season`; the catalog holds it once a file of it is on disk. `titleId` and `season` are null and `title` is `name` when there is no video in it, or as long as nobody has answered for a link; `name` is then what the link calls it, `Magnet link` when it doesn't |
 | `status` | `downloading`, `waiting`, `paused` or `failed` |
 | `progress` | percent |
 | `left` | seconds until it is whole at the present `speed` (bytes per second); null when that cannot be told |
@@ -266,9 +267,10 @@ up first, and until that is known it is not listed.
 - `POST /api/downloads/torrent` — the same for a `.torrent` file, the multipart field `file`
 - `POST /api/downloads/{gid}/pause` / `POST /api/downloads/{gid}/resume`
 - `DELETE /api/downloads/{gid}` — ends a download and deletes what has arrived of it, with the torrent file aria2 keeps;
-  of a finished one only aria2's entry goes
+  of a finished one only aria2's entry goes. The `gid` of a magnet link also ends the download it has led to
 
-What aria2 refuses answers 400, a `gid` it does not know 404. Without aria2 all of these answer 503.
+What aria2 refuses answers 400, and so does a link to a web page; a `gid` it does not know answers 404. Without aria2
+all of these answer 503.
 
 ### Uploads
 
@@ -457,6 +459,8 @@ same name is there to watch again.
 - `DELETE /api/catalog/file` — `{"path"}`; deletes one file with its subtitles and everyone's places in it. A title's
   last file takes the title along, as above. 409 for one of several as long as aria2 has the title's download, which
   would write it anew
+- `DELETE /api/catalog/subtitle` — `{"path"}`; deletes one of a file's `subtitles` and forgets who chose it. The TV stops
+  showing it first. 409 as long as it is still arriving
 
 ### Progress
 
@@ -538,7 +542,7 @@ plays or nothing has for 30 s. So does the subtitle one of them chose or sent.
 | `last` | whether the TV stops after this file |
 | `next` | the file that follows by itself, `{"path", "title", "season", "episode", "episodeTitle"}`, or null |
 | `audiostreams`, `videostreams` | as Kodi has them, `currentaudiostream` and `currentvideostream` too |
-| `subtitles` | those Kodi has, then the files in the catalog it has not loaded, `[{"index", "language", "name"}]`; `subtitleenabled` tells whether `currentsubtitle` is shown |
+| `subtitles` | those Kodi has, then the files in the catalog it has not loaded, `[{"index", "language", "name"}]`; one that is deleted meanwhile is no longer there, so `index` can have gaps. `subtitleenabled` tells whether `currentsubtitle` is shown |
 
 - `POST /api/player/paused` — `{"paused"}`
 - `POST /api/player/stop` — takes off what is on, and calls off what is on its way

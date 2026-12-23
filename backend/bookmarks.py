@@ -186,6 +186,15 @@ def forget(paths: Sequence[str]) -> None:
             db.executemany(f"DELETE FROM {table} WHERE path = ?", [(path,) for path in paths])
 
 
+def forget_subtitle(name: str, paths: Sequence[str]) -> None:
+    """Forgets who chose a subtitle file that goes, so that their choice in the title's other files counts again."""
+    with database() as db:
+        db.executemany(
+            "DELETE FROM subtitle_choices WHERE path = ? AND json_extract(choice, '$.name') = ?",
+            [(path, name) for path in paths],
+        )
+
+
 def delete_title(title: dict, records: Records) -> None:
     """Forgets a title whose files go, except that everyone who had finished it had."""
     finished = [

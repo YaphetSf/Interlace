@@ -28,7 +28,7 @@ actor RecordingTransport: Transport {
         case (.get, "/api/downloads"): name = "downloads"
         case (.post, "/api/downloads"), (.post, "/api/downloads/torrent"): name = "download"
         case (.get, "/api/catalog"), (_, "/api/catalog/match"), (_, "/api/catalog/watched"), (_, "/api/catalog/title"),
-             (_, "/api/catalog/place"), (_, "/api/catalog/file"), (_, "/api/bookmark"):
+             (_, "/api/catalog/place"), (_, "/api/catalog/file"), (_, "/api/catalog/subtitle"), (_, "/api/bookmark"):
             name = "catalog"
         case (.get, "/api/catalog/search"): name = "catalog-search"
         case (.get, "/api/progress"): name = "progress"

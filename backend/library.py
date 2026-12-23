@@ -579,6 +579,19 @@ def delete_file(video: Path) -> None:
     _delete(title, files)
 
 
+def delete_subtitle(path: Path) -> None:
+    """Deletes a subtitle file, and that anybody chose it."""
+    videos = [
+        file["path"]
+        for title in scan()
+        for file in title["files"]
+        if any(subtitle["path"] == str(path) for subtitle in file["subtitles"])
+    ]
+    _remove(path)
+    bookmarks.forget_subtitle(path.name, videos)
+    logger.info("Deleted %s", path.name)
+
+
 def delete_download(files: Iterable[Path]) -> None:
     """Deletes what has arrived of a download. Files it had not begun to write were here before, and stay."""
     root = config.DOWNLOAD_DIR.resolve()

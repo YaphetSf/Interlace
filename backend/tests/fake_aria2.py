@@ -1,7 +1,9 @@
 """An aria2 that answers as 1.37 does, its refusals included."""
 
 import json
+import re
 from pathlib import Path
+from urllib.parse import unquote
 
 import httpx
 
@@ -43,10 +45,10 @@ class FakeAria2:
         names = {f"{name}/{file}": size for file, size in files.items()}
         return self.add(gid, status, names, infoHash=info_hash, bittorrent={"info": {"name": name}}, **known)
 
-    def lookup(self, gid: str, status: str = "active", **known) -> dict:
+    def lookup(self, gid: str, status: str = "active", name: str = "Some.Film.2020", **known) -> dict:
         """What a magnet link is until others have said what it stands for."""
         download = self.add(gid, status, {"": (0, 0)}, infoHash="ab" * 20, bittorrent={"announceList": []}, **known)
-        download["files"][0] |= {"path": "[METADATA]Some.Film.2020", "uris": []}
+        download["files"][0] |= {"path": f"[METADATA]{name}", "uris": []}
         return download
 
     def answer(self, request: httpx.Request) -> httpx.Response:
@@ -98,11 +100,16 @@ class FakeAria2:
         return self._told([download], keys)[0]
 
     def addUri(self, uris):
-        if not uris[0].startswith(("http", "magnet:")):
+        gid = f"link{len(self.queue)}"
+        if uris[0].startswith("magnet:"):
+            name = re.search(r"[?&]dn=([^&]*)", uris[0])
+            self.lookup(gid, name=unquote(name[1]) if name else "ab" * 20)
+        elif uris[0].startswith("http"):
+            download = self.add(gid, "active", {"": (0, 0)})
+            download["files"][0]["uris"] = [{"uri": uris[0], "status": "used"}]
+        else:
             raise Refusal("No URI to download.")
-        download = self.add(f"link{len(self.queue)}", "active", {"": (0, 0)})
-        download["files"][0]["uris"] = [{"uri": uris[0], "status": "used"}]
-        return download["gid"]
+        return gid
 
     def addTorrent(self, torrent):
         self.torrent("new", "active", "Paris.Texas.1984.1080p", "cd" * 20, {"Paris.Texas.mkv": (0, 1000)})

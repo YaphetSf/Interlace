@@ -520,7 +520,8 @@ ENGLISH = {"index": 0, "language": "eng", "name": "(External)"}
 
 
 def beside(video, name):
-    path = video.with_name(name)
+    path = video.parent / name
+    path.parent.mkdir(exist_ok=True)
     path.write_text("1\n")
     return path
 
@@ -599,6 +600,56 @@ async def test_one_a_phone_sent_is_the_one_chosen(monkeypatch, home, kodi, tv):
     assert [subtitle["language"] for subtitle in tv.state()["subtitles"]] == ["eng", "chi"]
     chosen = {"kind": "sidecar", "label": "zh", "name": sent.name}
     assert bookmarks.subtitle_choice("ben", home.film)["subtitle"] == chosen
+
+
+def numbers(tv):
+    return [subtitle["index"] for subtitle in tv.state()["subtitles"]]
+
+
+async def test_a_subtitle_that_is_deleted_leaves_the_tv(home, kodi, tv):
+    kodi.subtitles[str(home.film)] = [ENGLISH, ENGLISH | {"index": 1, "language": "chi"}]
+    english, chinese = (beside(home.film, f"Film (2020).{language}.srt") for language in ("en", "zh"))
+    # Kodi does not look into that folder.
+    beside(home.film, "Subs/2_Signs.srt")
+    await tv.play(BOTH, home.film)
+    await until(lambda: numbers(tv) == [0, 1, 2])
+    await tv.subtitle(0)
+    # Another film's is nothing to it.
+    await tv.leave_subtitle(beside(home.first, "Show.S01E01.en.srt"))
+    assert kodi.shown == 0 and numbers(tv) == [0, 1, 2]
+    await tv.leave_subtitle(english)
+    english.unlink()
+    events.changed("catalog")
+    assert kodi.shown is None and numbers(tv) == [1, 2] and not tv.state()["subtitleenabled"]
+    # Nobody chose to have none.
+    assert bookmarks.subtitle_choice("ann", home.film)["subtitle"]["kind"] == "sidecar"
+    await asyncio.sleep(0.1)
+    assert numbers(tv) == [1, 2]
+    with pytest.raises(NotNow, match="There is no such subtitle"):
+        await tv.subtitle(0)
+    for value, shown in (("next", 1), ("next", 2), ("next", 1), ("previous", 2)):
+        await tv.subtitle(value)
+        assert kodi.shown == shown and tv.state()["currentsubtitle"]["index"] == shown
+    # The one that is shown stays when another goes.
+    await tv.leave_subtitle(chinese)
+    assert kodi.shown == 2 and numbers(tv) == [2] and tv.state()["currentsubtitle"]["name"] == "Signs"
+    # Opened again, Kodi numbers what is there now.
+    kodi.subtitles[str(home.film)] = [ENGLISH | {"language": "chi"}]
+    await tv.play(BOTH, home.film)
+    await until(lambda: numbers(tv) == [0, 1])
+
+
+async def test_a_subtitle_sent_again_after_it_was_deleted_is_there_again(home, kodi, tv):
+    await tv.play(BOTH, home.film)
+    for _ in range(2):
+        sent = beside(home.film, "Film (2020).en.srt")
+        events.changed("catalog")
+        assert await tv._kodi.add_subtitle(str(home.film), str(sent))
+        await until(lambda: numbers(tv) == [0] and tv.state()["currentsubtitle"].get("index") == 0)
+        await tv.leave_subtitle(sent)
+        sent.unlink()
+        events.changed("catalog")
+        assert numbers(tv) == []
 
 
 async def test_what_kodi_shows_by_itself_it_says_a_second_later(monkeypatch, home, kodi, tv):

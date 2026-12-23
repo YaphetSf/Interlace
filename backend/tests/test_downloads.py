@@ -2,6 +2,7 @@ import asyncio
 import hashlib
 from types import SimpleNamespace
 
+import httpx
 import pytest
 
 import config
@@ -27,6 +28,7 @@ def bencode(value) -> bytes:
 INFO = {b"length": 5, b"name": FILM.encode(), b"piece length": 16384, b"pieces": bytes(range(20))}
 TORRENT = bencode({b"announce": b"http://example.com", b"info": INFO, b"url-list": [b"http://example.com/"]})
 HASH = hashlib.sha1(bencode(INFO)).hexdigest()
+MAGNET = f"magnet:?xt=urn:btih:{HASH}"
 
 
 @pytest.fixture
@@ -41,7 +43,7 @@ def root(tmp_path, monkeypatch):
 @pytest.fixture
 def aria2(root, httpx_mock):
     aria2 = FakeAria2(root)
-    httpx_mock.add_callback(aria2.answer, is_optional=True, is_reusable=True)
+    httpx_mock.add_callback(aria2.answer, url=downloads.aria2.url, is_optional=True, is_reusable=True)
     return aria2
 
 
@@ -116,6 +118,7 @@ def test_only_what_is_still_to_come_is_listed(client, aria2):
     keys = ("gid", "status", "titleId", "title", "season", "left")
     assert [tuple(item[key] for key in keys) for item in listed(client)] == [
         ("film", "downloading", FILM, "Paris Texas", None, 7),
+        ("magnet", "waiting", None, "Some.Film.2020", None, None),
         ("asking", "downloading", None, "example.com", None, None),
         ("later", "waiting", None, "example.com", None, None),
         ("held", "paused", "Held.2020.mkv", "Held", None, None),
@@ -155,7 +158,7 @@ def test_without_aria2_nothing_is_taken_for_finished(client, root):
     put(root, FILM)
     calls = [("GET", ""), ("POST", ""), ("POST", "/a/pause"), ("POST", "/a/resume"), ("DELETE", "/a")]
     for method, path in calls:
-        response = client.request(method, f"/api/downloads{path}", json={"uri": "https://example.com/film.mkv"})
+        response = client.request(method, f"/api/downloads{path}", json={"uri": MAGNET})
         assert (response.status_code, response.json()) == (503, {"detail": "aria2 isn't running"})
     # It would start over with a film that was deleted meanwhile.
     assert client.request("DELETE", "/api/catalog/title", json={"id": FILM}).status_code == 503
@@ -220,11 +223,101 @@ def test_pausing_and_going_on(client, aria2):
     assert (response.status_code, response.json()) == (404, {"detail": "That download is gone"})
 
 
-def test_adding_a_link(client, aria2):
-    assert client.post("/api/downloads", json={"uri": " https://example.com/a/The%20Film.2020.mkv?key=1\n"}).json() == {"gid": "link0"}
+def add(client, uri):
+    response = client.post("/api/downloads", json={"uri": uri})
+    return response.status_code, response.json()
+
+
+def test_adding_a_link(client, aria2, httpx_mock):
+    link = "https://example.com/a/The%20Film.2020.mkv?key=1"
+    httpx_mock.add_response(url=link, headers={"content-type": "video/x-matroska"})
+    assert add(client, f" {link}\n") == (200, {"gid": "link0"})
     assert listed(client)[0]["name"] == "The Film.2020.mkv"
-    response = client.post("/api/downloads", json={"uri": "film.mkv"})
-    assert (response.status_code, response.json()) == (400, {"detail": "That isn't a link to download"})
+    assert add(client, "film.mkv") == (400, {"detail": "That isn't a link to download"})
+
+
+def test_a_web_page_is_not_fetched(client, aria2, httpx_mock):
+    refused = (400, {"detail": "That is a web page, not a file"})
+    page = {"content-type": "text/html; charset=utf-8"}
+    httpx_mock.add_response(url="https://example.com/film", headers=page)
+    assert add(client, "https://example.com/film") == refused
+    # Many a link to a file leads to where one has to sign in.
+    httpx_mock.add_response(url="https://example.com/film.mkv", status_code=302, headers={"location": "/login"})
+    httpx_mock.add_response(url="https://example.com/login", headers=page)
+    assert add(client, "https://example.com/film.mkv") == refused
+    assert aria2.calls == []
+
+
+@pytest.mark.parametrize(
+    "answer",
+    [
+        {},
+        {"headers": {"content-type": "text/plain"}},
+        {"headers": {"content-type": "text/html", "content-disposition": 'attachment; filename="film.mkv"'}},
+        # aria2 will say why it fails.
+        {"status_code": 403, "headers": {"content-type": "text/html"}},
+        None,
+    ],
+)
+def test_a_link_whose_server_does_not_call_it_a_page_is_left_to_aria2(client, aria2, httpx_mock, answer):
+    link = "https://example.com/film.mkv"
+    if answer is None:
+        httpx_mock.add_exception(httpx.ConnectError("nobody there"), url=link)
+    else:
+        httpx_mock.add_response(url=link, **answer)
+    assert add(client, link) == (200, {"gid": "link0"})
+
+
+def test_a_magnet_link_is_listed_from_the_moment_it_is_asked_for(client, aria2):
+    assert add(client, f"{MAGNET}&dn=Slow+Horses%20S02&tr=udp%3A%2F%2Fexample.com") == (200, {"gid": "link0"})
+    waiting = {
+        "gid": "link0",
+        "name": "Slow Horses S02",
+        "titleId": None,
+        "title": "Slow Horses S02",
+        "season": None,
+        "status": "waiting",
+        "total": 0,
+        "completed": 0,
+        "progress": 0,
+        "speed": 0,
+        "left": None,
+        "is_torrent": True,
+        "error": None,
+    }
+    assert listed(client) == [waiting]
+    # The list of its files is all that comes, also in the moment when it is whole.
+    aria2.queue[0] |= {"totalLength": "30000", "completedLength": "30000"}
+    assert listed(client) == [waiting]
+    assert client.post("/api/downloads/link0/pause").status_code == 200
+    assert listed(client) == [waiting | {"status": "paused"}]
+    assert add(client, MAGNET) == (200, {"gid": "link1"})
+    assert [item["name"] for item in listed(client)] == ["Magnet link", "Slow Horses S02"]
+    for gid in ("link0", "link1"):
+        assert client.delete(f"/api/downloads/{gid}").status_code == 200
+    assert listed(client) == aria2.queue == aria2.ended == []
+
+
+def found_out(aria2, gid):
+    """A magnet link turns out to be the season: its lookup ends as that begins."""
+    lookup = aria2.queue.pop()
+    assert lookup["gid"] == gid
+    aria2.ended.append(lookup | {"status": "complete", "followedBy": ["season"]})
+    season(aria2)
+
+
+def test_a_magnet_link_gives_way_to_what_it_stands_for(client, aria2):
+    add(client, MAGNET)
+    found_out(aria2, "link0")
+    assert [(item["gid"], item["titleId"]) for item in listed(client)] == [("season", SHOW)]
+
+
+def test_a_magnet_link_that_was_just_found_out_takes_its_download_along(client, aria2):
+    add(client, MAGNET)
+    found_out(aria2, "link0")
+    assert client.delete("/api/downloads/link0").json() == {"ok": True}
+    assert on_disk(aria2.root) == []
+    assert listed(client) == aria2.queue == aria2.ended == []
 
 
 def test_adding_a_torrent(client, aria2):
@@ -249,6 +342,21 @@ def test_deleting_a_title_on_its_way_ends_its_download(client, aria2):
     # A film that is a file of its own is the whole title.
     assert client.request("DELETE", "/api/catalog/file", json={"path": f"{aria2.root}/{FILM}"}).json()["titles"] == []
     assert aria2.queue == [] and on_disk(aria2.root) == []
+
+
+def test_a_subtitle_on_its_way_stays_and_one_beside_it_goes(client, aria2):
+    aria2.torrent("season", "active", SHOW, HASH, {"Slow.Horses.S02E01.mkv": (5, 1000), "Slow.Horses.S02E01.en.srt": (5, 10)})
+    put(aria2.root, f"{SHOW}/Slow.Horses.S02E01.mkv", f"{SHOW}/Slow.Horses.S02E01.en.srt")
+    (aria2.root / SHOW / "Slow.Horses.S02E01.zh.srt").touch()
+    listed(client)
+
+    def delete(language):
+        path = f"{aria2.root}/{SHOW}/Slow.Horses.S02E01.{language}.srt"
+        return client.request("DELETE", "/api/catalog/subtitle", json={"path": path})
+
+    assert (delete("en").status_code, delete("en").json()) == (409, {"detail": "Still downloading"})
+    [title] = delete("zh").json()["titles"]
+    assert [subtitle["label"] for subtitle in title["files"][0]["subtitles"]] == ["en"]
 
 
 @pytest.mark.parametrize("title_id", ["", ".", "..", "/etc", "Missing", "a/b", "nul\0"])
@@ -314,7 +422,7 @@ async def test_the_list_is_read_when_something_is_added(aria2, told):
         async with asyncio.timeout(5):
             while not aria2.calls:
                 await asyncio.sleep(0)
-            await downloads.add("https://example.com/film.mkv")
+            await downloads.add(MAGNET)
             while not downloads.listed:
                 await asyncio.sleep(0)
     finally:

@@ -126,6 +126,12 @@ public struct InterlaceClient: Sendable {
         try await send(json("/api/catalog/file", method: .delete, body: PathRequest(path: path)))
     }
 
+    /// Deletes one of a file's `subtitles`. The TV stops showing it first.
+    @discardableResult
+    public func deleteSubtitle(path: String) async throws -> CatalogResponse {
+        try await send(json("/api/catalog/subtitle", method: .delete, body: PathRequest(path: path)))
+    }
+
     /// Deletes a title's files; it stays in the catalog for everyone who had finished it.
     @discardableResult
     public func deleteTitle(titleID: String) async throws -> CatalogResponse {

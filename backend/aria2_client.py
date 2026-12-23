@@ -15,6 +15,7 @@ _KEYS = [
     "files",
     "infoHash",
     "bittorrent",
+    "followedBy",
     "errorCode",
     "errorMessage",
 ]

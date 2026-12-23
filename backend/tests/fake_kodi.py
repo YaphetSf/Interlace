@@ -14,6 +14,7 @@ It announces what it does back to back with its answers and without separators. 
   neither.
 - It lists a file's folder when it opens the file, and any folder it is to find music in. What came into one after that it
   takes for missing. A subtitle like that is in its list all the same, and it shows none.
+- A subtitle file that is deleted stays in its list, and one it is given again keeps its number there.
 """
 
 import asyncio
@@ -51,6 +52,8 @@ class FakeKodi:
         self.films: dict[str, float] = {}
         self.broken: set[str] = set()
         self.subtitles: dict[str, list[dict]] = {}
+        # The number of each subtitle file it was given.
+        self._given: dict[str, int] = {}
         # Whether a file waits for `begin()` before its picture moves.
         self.slow = False
         # How many times more each of these methods fails, and how long each takes to answer.
@@ -317,8 +320,9 @@ class FakeKodi:
         words = re.split(r"[ .-]+", Path(subtitle).stem.removeprefix(Path(self.file).stem).lstrip(" .-"))
         language = next((_LANGUAGES[word] for word in words if word in _LANGUAGES), "")
         name = " ".join([*(word for word in words if word not in _LANGUAGES), "(External)"])
-        listed.append({"index": len(listed), "language": language, "name": name})
-        self._show(len(listed) - 1 if self._finds(Path(subtitle)) else None)
+        number = self._given.setdefault(subtitle, len(listed))
+        listed[number:number + 1] = [{"index": number, "language": language, "name": name}]
+        self._show(number if self._finds(Path(subtitle)) else None)
         return "OK"
 
     def _show(self, subtitle: int | None) -> None:

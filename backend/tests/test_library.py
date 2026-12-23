@@ -863,6 +863,37 @@ def test_an_episode_goes_with_its_subtitles_and_records(client, show_dir):
         assert delete_file(client, path).status_code == status
 
 
+def test_a_subtitle_goes_and_nobody_has_chosen_it(client, show_dir):
+    show = show_dir("Show.S01", "Show.S01E01.mkv", "Show.S01E02.mkv")
+    first, second = show / "Show.S01E01.mkv", show / "Show.S01E02.mkv"
+    for path in ("Show.S01E01.en.srt", "Show.S01E02.en.srt", "Show.S01E02.zh.srt", "Subs/Show.S01E02/2_German.srt"):
+        (show / path).parent.mkdir(parents=True, exist_ok=True)
+        (show / path).touch()
+
+    def delete_subtitle(path):
+        return client.request("DELETE", "/api/catalog/subtitle", json={"path": str(path)})
+
+    english = {"kind": "sidecar", "label": "en", "name": "Show.S01E01.en.srt"}
+    chinese = {"kind": "sidecar", "label": "zh", "name": "Show.S01E02.zh.srt"}
+    for path, subtitle in ((first, english), (second, chinese)):
+        client.post("/api/subtitle-choice", json={"path": str(path), "subtitle": subtitle})
+    for name, labels in (("Show.S01E02.zh.srt", ["en", "German"]), ("Subs/Show.S01E02/2_German.srt", ["en"])):
+        response = delete_subtitle(show / name)
+        assert response.status_code == 200 and response.json() == client.get("/api/catalog").json()
+        [title] = response.json()["titles"]
+        assert [[subtitle["label"] for subtitle in file["subtitles"]] for file in title["files"]] == [["en"], labels]
+    assert sorted(path.name for path in show.iterdir()) == [
+        "Show.S01E01.en.srt", "Show.S01E01.mkv", "Show.S01E02.en.srt", "Show.S01E02.mkv",
+    ]  # fmt: skip
+    # Its episode goes by what was chosen in the other one again.
+    chosen = client.get("/api/subtitle-choice", params={"path": str(second)}).json()["subtitle"]
+    assert chosen == english
+    (show / "folder.srt").mkdir()
+    for path, status in ((second, 404), (show / "missing.srt", 404), (show / "folder.srt", 404), ("/etc/passwd", 403)):
+        assert delete_subtitle(path).status_code == status
+    assert second.is_file()
+
+
 def test_a_file_that_is_the_whole_title_takes_it_along(client, show_dir):
     folder = show_dir("Film (2020)", "Film.2020.mkv")
     for name in ("Film.2020.en.srt", "RARBG.txt", "Sample.mkv"):

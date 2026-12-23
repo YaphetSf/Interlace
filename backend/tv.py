@@ -68,10 +68,12 @@ class _Film:
     player: int = VIDEO
     position: int = 0
     streams: dict = field(default_factory=dict)
-    # The subtitles as Kodi lists them and as they are offered, and which is shown.
+    # The subtitles as Kodi lists them and as they are offered, and the number of the one that is shown.
     listed: list[dict] = field(default_factory=list)
     subtitles: list[Subtitle] = field(default_factory=list)
     subtitle: int | None = None
+    # The subtitle files deleted since it was opened, by path, each with Kodi's number for it.
+    gone: dict[str, int | None] = field(default_factory=dict)
     read: float = field(default_factory=monotonic)
 
 
@@ -182,7 +184,7 @@ class TV:
         if on is None:
             return state
         position = self._position()
-        shown = on.subtitles[on.subtitle].shown if on.subtitle is not None else {}
+        shown = next((subtitle.shown for subtitle in on.subtitles if subtitle.shown["index"] == on.subtitle), {})
         sitting, web = self._sitting, "://" in on.file
         return state | {
             "playerid": on.player,
@@ -198,7 +200,7 @@ class TV:
             **on.streams,
             "subtitles": [subtitle.shown for subtitle in on.subtitles],
             "currentsubtitle": shown,
-            "subtitleenabled": on.subtitle is not None,
+            "subtitleenabled": bool(shown),
             "last": sitting is not None and sitting.last,
             "next": self._playlist.next if sitting and self._playlist and not sitting.last else None,
             "people": list(sitting.people) if sitting else [],
@@ -374,6 +376,20 @@ class TV:
             with contextlib.suppress(KodiAway, KodiRefused):
                 await self.stop()
 
+    async def leave_subtitle(self, path: Path) -> None:
+        """Goes on without a subtitle file, which is about to be deleted. Kodi lists it until the film is opened again."""
+        async with self._command():
+            on = self._on
+            subtitle = next((item for item in on.subtitles if item.path == str(path)), None) if on else None
+            if subtitle is None:
+                return
+            number = subtitle.shown["index"]
+            if on.subtitle == number:
+                with contextlib.suppress(KodiAway, KodiRefused):
+                    await self._show(None)
+            on.gone[subtitle.path] = number if subtitle.listed else None
+            on.subtitles.remove(subtitle)
+
     async def watch(self, people: Sequence[str]) -> None:
         """Who is watching from now on. They can come in halfway through a file that nobody was."""
         async with self._command():
@@ -468,14 +484,16 @@ class TV:
         """Shows a subtitle, by its number or as off, on, next or previous, and keeps it for everyone watching."""
         async with self._command():
             on = self._need()
-            if value in ("on", "next", "previous") and on.subtitles:
+            offered = {subtitle.shown["index"]: subtitle for subtitle in on.subtitles}
+            if value in ("on", "next", "previous") and offered:
                 # Counted here: Kodi takes a moment to say what it has come to.
-                shown = -1 if on.subtitle is None else on.subtitle
-                number = {"on": max(shown, 0), "next": shown + 1, "previous": max(shown, 0) - 1}[value]
-                value = number % len(on.subtitles)
-            if value != "off" and value not in range(len(on.subtitles)):
+                numbers = list(offered)
+                place = numbers.index(on.subtitle) if on.subtitle in offered else -1
+                place = {"on": max(place, 0), "next": place + 1, "previous": max(place, 0) - 1}[value]
+                value = numbers[place % len(numbers)]
+            if value != "off" and value not in offered:
                 raise NotNow("There is no such subtitle")
-            chosen = None if value == "off" else on.subtitles[value]
+            chosen = offered.get(value)
             await self._show(chosen)
             await self._choose(chosen.choice if chosen else {"kind": "off"})
 
@@ -489,10 +507,10 @@ class TV:
         index = subtitle.shown["index"] if subtitle else None
         if subtitle is None:
             await self._kodi.call("Player.SetSubtitle", playerid=on.player, subtitle="off")
-        elif subtitle.path:
-            await self._kodi.load_subtitle(on.player, subtitle.path)
-        else:
+        elif subtitle.listed:
             await self._kodi.call("Player.SetSubtitle", playerid=on.player, subtitle=index, enable=True)
+        else:
+            await self._kodi.load_subtitle(on.player, subtitle.path)
         on.subtitle = index
         # Kodi takes up to a second to load one, and to say so.
         self._settled = self._due["look"] = monotonic() + RETRY
@@ -558,6 +576,9 @@ class TV:
 
     async def _sent(self, path: str) -> None:
         """A phone sent a subtitle, and Kodi is loading it. It is as good as picked."""
+        if self._on:
+            # One of a name that was deleted is under its number again.
+            self._on.gone.pop(path, None)
         await self._line_up()
         file = self._playlist.file if self._playlist else {"subtitles": []}
         await self._choose(next((tv_subtitles.kept(sent) for sent in file["subtitles"] if sent["path"] == path), None))
@@ -632,10 +653,12 @@ class TV:
         if self._on and self._on.file == found.file and (not again or self._awaited):
             if settling and found.listed == self._on.listed:
                 found.subtitle = self._on.subtitle
+            found.gone = self._on.gone
             self._on = found
         else:
             await self._meet(found)
-        found.subtitles = tv_subtitles.offered(found.listed, self._playlist.file if self._playlist else None)
+        file = self._playlist.file if self._playlist else None
+        found.subtitles = tv_subtitles.offered(found.listed, file, found.gone)
         return True
 
     async def _read(self) -> _Film | None:

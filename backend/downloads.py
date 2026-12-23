@@ -8,6 +8,7 @@ from contextlib import suppress
 from pathlib import Path
 from urllib.parse import unquote, urlsplit
 
+import httpx
 from starlette.concurrency import run_in_threadpool
 
 import config
@@ -31,6 +32,8 @@ _ERRORS = {
     "13": "It is already here",
 }
 _LENGTH = re.compile(rb"(\d+):")
+# What aria2 puts before the name a magnet link gives, while it asks others what the link stands for.
+_LOOKUP = "[METADATA]"
 
 
 class Refused(ValueError):
@@ -39,19 +42,23 @@ class Refused(ValueError):
 
 def _is_unfinished(download: dict) -> bool:
     # One that only seeds has all it came for.
-    whole = download["completedLength"] == download["totalLength"] != "0"
+    whole = download["completedLength"] == download["totalLength"] != "0" and not _is_lookup(download)
     return download["status"] == "error" or download["status"] in _STATUS and not whole
 
 
 def _is_lookup(download: dict) -> bool:
     """Whether this only asks others what a magnet link stands for."""
-    return download["files"][0]["path"].startswith("[METADATA]")
+    return download["files"][0]["path"].startswith(_LOOKUP)
 
 
 def _link_name(download: dict) -> str:
-    """What a link calls the thing it stands for, while its server has not answered."""
-    uris = download["files"][0]["uris"]
-    link = urlsplit(uris[0]["uri"] if uris else "")
+    """What a link calls the thing it stands for, while nobody has answered for it."""
+    file = download["files"][0]
+    if _is_lookup(download):
+        name = file["path"].removeprefix(_LOOKUP)
+        # A link that gives no name has its hash there.
+        return "Magnet link" if name in ("", download["infoHash"]) else name.replace("+", " ")
+    link = urlsplit(file["uris"][0]["uri"] if file["uris"] else "")
     return unquote(link.path).rstrip("/").rsplit("/", 1)[-1] or link.hostname or download["gid"]
 
 
@@ -68,13 +75,18 @@ def _item(download: dict) -> dict:
     total, completed = int(download["totalLength"]), int(download["completedLength"])
     # A paused one keeps the speed it had for a while.
     speed = int(download["downloadSpeed"]) if download["status"] == "active" else 0
+    status = _STATUS[download["status"]]
+    if _is_lookup(download):
+        # What comes meanwhile is only the list of its files.
+        total = completed = speed = 0
+        status = "waiting" if status == "downloading" else status
     files = list(_files(download))
     name = download.get("bittorrent", {}).get("info", {}).get("name") or (files[0].name if files else _link_name(download))
     return {
         "gid": download["gid"],
         "name": name,
         **(library.heading(files) or {"titleId": None, "title": name, "season": None}),
-        "status": _STATUS[download["status"]],
+        "status": status,
         "total": total,
         "completed": completed,
         "progress": round(completed / total * 100, 1) if total else 0,
@@ -101,8 +113,7 @@ def _missing(arriving: dict[str, float]) -> set[str]:
 
 
 def _read(downloads: list[dict]) -> tuple[list[dict], dict[str, float]]:
-    items = [_item(download) for download in downloads if _is_unfinished(download) and not _is_lookup(download)]
-    return items, _arriving(downloads)
+    return [_item(download) for download in downloads if _is_unfinished(download)], _arriving(downloads)
 
 
 async def refresh() -> bool:
@@ -163,7 +174,23 @@ async def _ask(request, otherwise: str):
     return answer
 
 
+async def _is_page(uri: str) -> bool:
+    """Whether a web page is behind a link, which aria2 would fetch like any file. It is one only when its server says
+    so; of a server that doesn't answer aria2 will find out why."""
+    if not uri.lower().startswith(("http://", "https://")):
+        return False
+    try:
+        async with httpx.AsyncClient(follow_redirects=True) as client, client.stream("GET", uri) as answer:
+            kind, use = (answer.headers.get(name, "").lower() for name in ("content-type", "content-disposition"))
+    except (httpx.HTTPError, httpx.InvalidURL):
+        return False
+    # Many a script says of every file it hands out that it is a page.
+    return answer.is_success and kind.startswith("text/html") and not use.startswith("attachment")
+
+
 async def add(uri: str) -> str:
+    if await _is_page(uri):
+        raise Refused("That is a web page, not a file")
     return await _ask(aria2.add_uri(uri), "That isn't a link to download")
 
 
@@ -193,6 +220,9 @@ async def remove(gid: str) -> None:
         others = [other for other in downloads if other is not download and other["status"] in _STATUS]
         await run_in_threadpool(_delete, download, others)
         events.changed("catalog")
+    # A magnet link may have been found out since the phone saw it.
+    for follower in download.get("followedBy", []):
+        await remove(follower)
     _wake()
 
 

@@ -5,6 +5,7 @@ the film by its index and language.
 """
 
 import re
+from collections.abc import Mapping
 from dataclasses import dataclass
 from pathlib import Path
 
@@ -18,30 +19,34 @@ class Subtitle:
     shown: dict
     # As it is kept for a person; None when the catalog does not know it.
     choice: dict | None = None
-    # The file Kodi has to load before it can show it.
+    # The file it is; None for a stream of the film, and when the catalog does not know it.
     path: str | None = None
+    # Whether Kodi has it. If not it has to load the file before it can show it.
+    listed: bool = True
 
 
-def offered(listed: list[dict], file: dict | None) -> list[Subtitle]:
-    """`listed` as Kodi has them, `file` as the catalog has it."""
-    left = list(file["subtitles"]) if file else []
+def offered(listed: list[dict], file: dict | None, gone: Mapping[str, int | None] = {}) -> list[Subtitle]:
+    """`listed` as Kodi has them, `file` as the catalog has it. `gone` are the subtitle files deleted since Kodi opened
+    the film, by path and with the numbers under which it still lists them."""
+    left = [sidecar for sidecar in file["subtitles"] if sidecar["path"] not in gone] if file else []
     streams = iter(file["media"]["subtitles"] if file and file["media"] else [])
-    files = _pair([entry for entry in listed if entry["name"].endswith(_EXTERNAL)], left, file)
+    there = [entry for entry in listed if entry["index"] not in gone.values()]
+    files = _pair([entry for entry in there if entry["name"].endswith(_EXTERNAL)], left, file)
     subtitles = []
-    for entry in listed:
-        name, choice = entry["name"].removesuffix(_EXTERNAL).strip(), None
+    for entry in there:
+        name, choice, path = entry["name"].removesuffix(_EXTERNAL).strip(), None, None
         if not entry["name"].endswith(_EXTERNAL):
             stream = next(streams, {})
             if stream.get("index") is not None:
                 choice = {"kind": "stream", "index": stream["index"], "language": stream["language"]}
         elif sidecar := files.get(entry["index"]):
-            choice = kept(sidecar)
+            choice, path = kept(sidecar), sidecar["path"]
             # Without a language Kodi has only the bare name of the file.
             name = name if entry["language"] else sidecar["label"]
-        subtitles.append(Subtitle(entry | {"name": name}, choice))
-    for sidecar in left:
-        shown = {"index": len(subtitles), "language": "", "name": sidecar["label"]}
-        subtitles.append(Subtitle(shown, kept(sidecar), sidecar["path"]))
+        subtitles.append(Subtitle(entry | {"name": name}, choice, path))
+    for number, sidecar in enumerate(left, len(listed)):
+        shown = {"index": number, "language": "", "name": sidecar["label"]}
+        subtitles.append(Subtitle(shown, kept(sidecar), sidecar["path"], listed=False))
     return subtitles
 
 

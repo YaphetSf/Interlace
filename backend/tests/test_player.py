@@ -128,12 +128,15 @@ def test_what_is_deleted_leaves_the_tv_first(client, asked, mock_download_dir, m
         left.append(path)
 
     monkeypatch.setattr(api.tv, "leave", leave)
+    monkeypatch.setattr(api.tv, "leave_subtitle", leave)
+    root = mock_download_dir.resolve()
+    (root / "tv.en.srt").touch()
     # One that is no title touches nothing.
     assert client.request("DELETE", "/api/catalog/title", json={"id": ""}).status_code == 404
     assert client.request("DELETE", "/api/catalog/title", json={"id": "Movies"}).status_code == 200
-    assert client.request("DELETE", "/api/catalog/file", json={"path": str(mock_download_dir / "tv.mp4")}).status_code == 200
-    root = mock_download_dir.resolve()
-    assert left == [root / "Movies", root / "tv.mp4"] and not any(path.exists() for path in left)
+    for route, name in (("subtitle", "tv.en.srt"), ("file", "tv.mp4")):
+        assert client.request("DELETE", f"/api/catalog/{route}", json={"path": str(root / name)}).status_code == 200
+    assert left == [root / "Movies", root / "tv.en.srt", root / "tv.mp4"] and not any(path.exists() for path in left)
 
 
 def test_frames_and_strips(client, mock_download_dir, monkeypatch):

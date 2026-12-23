@@ -501,6 +501,18 @@ async def catalog_delete_file(body: PathIn, person: Person):
     return await deleted(person, catalog_library.delete_file, video)
 
 
+@api.delete("/api/catalog/subtitle")
+async def catalog_delete_subtitle(body: PathIn, person: Person):
+    subtitle = library_path(body.path)
+    if subtitle.suffix.lower() not in _SUBTITLE_SUFFIXES or not subtitle.is_file():
+        raise HTTPException(404, "Subtitle not found")
+    if str(subtitle) in catalog_library.arriving:
+        # aria2 would only write it anew.
+        raise HTTPException(409, "Still downloading")
+    await tv.leave_subtitle(subtitle)
+    return await deleted(person, catalog_library.delete_subtitle, subtitle)
+
+
 async def deleted(person: str, delete, what) -> dict:
     try:
         return await changed(person, delete, what)

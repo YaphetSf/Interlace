@@ -8,10 +8,10 @@ public struct DownloadResponse: Codable, Equatable, Sendable {
     public let gid: String
 }
 
-/// A download that is not finished.
+/// A download that is not finished. A magnet link is one of its own, which waits, until it is known what it stands for.
 public struct DownloadItem: Codable, Equatable, Identifiable, Sendable {
     public let gid: String
-    /// The torrent's or the file's own name, a link's address until its server has answered.
+    /// The torrent's or the file's own name, what a link calls it until somebody has answered for that.
     public let name: String
     /// The title it brings, by the id, name and season the catalog has for it. The catalog holds it once a file of it
     /// is on disk. nil when it brings no video, or it is not known yet; `title` is `name` then.
