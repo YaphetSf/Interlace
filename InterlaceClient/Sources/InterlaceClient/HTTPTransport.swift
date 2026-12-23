@@ -9,7 +9,7 @@ public struct InterlaceEndpoint: Equatable, Sendable {
     }
 }
 
-public final class HTTPTransport: FileUploadTransport, Sendable {
+public final class HTTPTransport: FileUploadTransport, EventTransport, Sendable {
     private let resolve: @Sendable () -> InterlaceEndpoint?
     private let key: @Sendable () -> String?
     private let session: URLSession
@@ -34,6 +34,20 @@ public final class HTTPTransport: FileUploadTransport, Sendable {
 
     public func perform(_ request: InterlaceRequest) async throws -> InterlaceResponse {
         try await load(urlRequest(request), delegate: nil)
+    }
+
+    public func stream(_ request: InterlaceRequest) async throws -> URLSession.AsyncBytes {
+        var built = try urlRequest(request)
+        built.setValue("text/event-stream", forHTTPHeaderField: "Accept")
+        // It is silent between changes but for the server's keepalive every 15 s.
+        built.timeoutInterval = 45
+        let (bytes, response) = try await session.bytes(for: built)
+        guard let http = response as? HTTPURLResponse else { throw InterlaceError.badResponse }
+        switch http.statusCode {
+        case 200: return bytes
+        case 401: throw InterlaceError.unauthorized
+        default: throw InterlaceError.http(status: http.statusCode, detail: "")
+        }
     }
 
     public func fileRequest(path: String) throws -> URLRequest {

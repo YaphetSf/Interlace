@@ -20,6 +20,8 @@ import Testing
     let catalog = try decodeFixture("catalog", as: CatalogResponse.self)
     #expect(try await client.deleteLibraryItem(path: "/downloads/Series/Episode.mkv") == catalog)
     #expect(try await client.thumbnail(path: "/downloads/Film & Cut.mkv") == Data([0xFF, 0xD8, 0xFF, 0xD9]))
+    #expect(try await client.frame(path: "/downloads/Film & Cut.mkv", at: 754.2) == Data([0xFF, 0xD8, 0xFF, 0xD9]))
+    #expect(try await client.strip(path: "/downloads/Film & Cut.mkv") == Data([0xFF, 0xD8, 0xFF, 0xD9]))
     try await client.play(path: "/downloads/Series/Episode.mkv")
     try await client.play(path: "/downloads/Series/Episode.mkv", people: ["ding", "sienna"], position: 12.5)
     try await client.stream(url: "https://example.test/watch?v=1", quality: .compatible)
@@ -28,6 +30,8 @@ import Testing
     _ = try await client.player()
     try await client.setPeople(["ding"])
     try await client.playPause()
+    try await client.setPaused(true)
+    try await client.stopAfterThis(true)
     try await client.stop()
     try await client.seek(percentage: 42.5)
     try await client.skip(seconds: -30)
@@ -41,9 +45,9 @@ import Testing
     try await client.setSubtitle(.next)
     try await client.setSubtitle(.previous)
     try await client.subtitleDelay(.minus)
-    try await client.subtitleDelay(.plus)
+    try await client.subtitleDelay(.plus, steps: 8)
     try await client.audioDelay(.minus)
-    try await client.audioDelay(.plus)
+    try await client.audioDelay(.plus, steps: 8)
     _ = try await client.catalog()
     #expect(try await client.art(titleID: "The Office & Extras+", kind: .poster) == Data([0xFF, 0xD8, 0xFF, 0xD9]))
     #expect(try await client.art(titleID: "The Office & Extras+", kind: .backdrop) == Data([0xFF, 0xD8, 0xFF, 0xD9]))
@@ -95,6 +99,8 @@ import Testing
         .init(method: .get, path: "/api/library", query: [.init(name: "path", value: "Series/Season 1 & extras")]),
         .init(method: .delete, path: "/api/library", json: #"{"path":"/downloads/Series/Episode.mkv"}"#),
         .init(method: .get, path: "/api/thumbnail", query: [.init(name: "path", value: "/downloads/Film & Cut.mkv")]),
+        .init(method: .get, path: "/api/frame", query: [.init(name: "path", value: "/downloads/Film & Cut.mkv"), .init(name: "at", value: "754.2")]),
+        .init(method: .get, path: "/api/strip", query: [.init(name: "path", value: "/downloads/Film & Cut.mkv")]),
         .init(method: .post, path: "/api/play", json: #"{"path":"/downloads/Series/Episode.mkv","people":[]}"#),
         .init(method: .post, path: "/api/play", json: #"{"path":"/downloads/Series/Episode.mkv","people":["ding","sienna"],"position":12.5}"#),
         .init(method: .post, path: "/api/stream", json: #"{"url":"https://example.test/watch?v=1","quality":"compatible"}"#),
@@ -103,6 +109,8 @@ import Testing
         .init(method: .get, path: "/api/player"),
         .init(method: .post, path: "/api/player/people", json: #"{"people":["ding"]}"#),
         .init(method: .post, path: "/api/player/playpause"),
+        .init(method: .post, path: "/api/player/paused", json: #"{"paused":true}"#),
+        .init(method: .post, path: "/api/player/last", json: #"{"last":true}"#),
         .init(method: .post, path: "/api/player/stop"),
         .init(method: .post, path: "/api/player/seek", json: #"{"percentage":42.5}"#),
         .init(method: .post, path: "/api/player/skip", json: #"{"seconds":-30}"#),
@@ -115,10 +123,10 @@ import Testing
         .init(method: .post, path: "/api/player/subtitle", json: #"{"value":"on"}"#),
         .init(method: .post, path: "/api/player/subtitle", json: #"{"value":"next"}"#),
         .init(method: .post, path: "/api/player/subtitle", json: #"{"value":"previous"}"#),
-        .init(method: .post, path: "/api/player/subtitle-delay", json: #"{"direction":"minus"}"#),
-        .init(method: .post, path: "/api/player/subtitle-delay", json: #"{"direction":"plus"}"#),
-        .init(method: .post, path: "/api/player/audio-delay", json: #"{"direction":"minus"}"#),
-        .init(method: .post, path: "/api/player/audio-delay", json: #"{"direction":"plus"}"#),
+        .init(method: .post, path: "/api/player/subtitle-delay", json: #"{"direction":"minus","steps":1}"#),
+        .init(method: .post, path: "/api/player/subtitle-delay", json: #"{"direction":"plus","steps":8}"#),
+        .init(method: .post, path: "/api/player/audio-delay", json: #"{"direction":"minus","steps":1}"#),
+        .init(method: .post, path: "/api/player/audio-delay", json: #"{"direction":"plus","steps":8}"#),
         .init(method: .get, path: "/api/catalog"),
         .init(method: .get, path: "/api/art", query: [.init(name: "id", value: "The Office & Extras+"), .init(name: "kind", value: "poster")]),
         .init(method: .get, path: "/api/art", query: [.init(name: "id", value: "The Office & Extras+"), .init(name: "kind", value: "backdrop")]),

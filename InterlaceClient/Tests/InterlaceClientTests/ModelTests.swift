@@ -163,6 +163,7 @@ func catalogMediaDecodesHDRAndStreamMetadata(rawValue: String, hdr: HDRFormat) t
     #expect(try decode(#""automatic""#, as: MatchSource.self) == .other)
     #expect(try decode(#""collection""#, as: CatalogKind.self) == .other)
     #expect(try decode(#""symlink""#, as: LibraryItemType.self) == .other)
+    #expect(try decode(#""cast""#, as: PlayerSource.self) == .other)
     #expect(try decode(#""hlg""#, as: HDRFormat.self) == .hlg)
     #expect(throws: DecodingError.self) { try decode("1", as: HDRFormat.self) }
 }
@@ -278,9 +279,10 @@ func catalogMediaDecodesHDRAndStreamMetadata(rawValue: String, hdr: HDRFormat) t
 
 @Test func activePlayerFixtureDecodesKodiStreamObjects() throws {
     let player = try decodeFixture("player-active", as: PlayerState.self)
-    #expect(player.active && player.playerID == 1)
-    #expect(player.title == "An episode" && player.file == "/downloads/Series/Episode.mkv")
-    #expect(player.percentage == 25.5 && player.time == 120 && player.totalTime == 480 && player.speed == 1)
+    #expect(player.active && !player.away && player.playerID == 1)
+    #expect(player.title == "Episode.mkv" && player.file == "/downloads/Series/Episode.mkv")
+    #expect(player.source == .file && player.quality == nil)
+    #expect(player.percentage == 25.5 && player.time == 122.4 && player.totalTime == 480 && player.speed == 1)
     #expect(player.volume == 65 && player.muted == false && player.people == ["ding", "sienna"])
     #expect(player.currentAudioIndex == 0 && player.currentAudioStream?.channels == 2)
     #expect(player.currentAudioStream?.language == "eng" && player.currentAudioStream?.codec == "aac")
@@ -289,18 +291,41 @@ func catalogMediaDecodesHDRAndStreamMetadata(rawValue: String, hdr: HDRFormat) t
     #expect(player.subtitles.map(\.index) == [0, 1])
     #expect(player.currentSubtitleIndex == 1 && player.subtitleEnabled)
     #expect(player.audioStreams.first?.id == 0)
+    #expect(!player.last && player.next?.path == "/downloads/Series/Next.mkv")
+    #expect(player.next?.title == "The Series" && player.next?.episodeTitle == "The Next One")
+    #expect(player.next?.season == 2 && player.next?.episode == 2)
 }
 
-@Test func inactiveAndEmptyStreamPlayerFixturesDecode() throws {
+@Test func aPlayersClockRunsFromWhenItCame() throws {
+    func player(speed: Int, total: Double) throws -> PlayerState {
+        try JSONDecoder().decode(PlayerState.self, from: Data(#"{"active":true,"time":100.5,"totaltime":\#(total),"speed":\#(speed),"people":[]}"#.utf8))
+    }
+    let playing = try player(speed: 1, total: 110)
+    #expect(abs(playing.received.timeIntervalSinceNow) < 5)
+    #expect(abs(playing.position(at: playing.received + 4) - 104.5) < 0.001)
+    // Never past the end, nor before it came.
+    #expect(playing.position(at: playing.received + 60) == 110)
+    #expect(playing.position(at: playing.received - 60) == 100.5)
+    // How long it is need not be known.
+    let endless = try player(speed: 1, total: 0)
+    #expect(abs(endless.position(at: endless.received + 60) - 160.5) < 0.001)
+    let paused = try player(speed: 0, total: 110)
+    #expect(paused.position(at: paused.received + 60) == 100.5)
+}
+
+@Test func playersWithNothingOnAndWithoutStreamsDecode() throws {
     let inactive = try decodeFixture("player-inactive", as: PlayerState.self)
-    #expect(!inactive.active && inactive.volume == 65 && inactive.muted == true)
+    #expect(!inactive.active && !inactive.away && inactive.volume == 65 && inactive.muted == true)
     #expect(inactive.playerID == nil && inactive.file == nil && inactive.title == nil)
     #expect(inactive.time == 0 && inactive.totalTime == 0 && inactive.percentage == 0 && inactive.speed == 0)
     #expect(inactive.audioStreams.isEmpty && inactive.videoStreams.isEmpty && inactive.subtitles.isEmpty)
-    let empty = try decodeFixture("player-empty-streams", as: PlayerState.self)
-    #expect(empty.active && empty.speed == 0)
-    #expect(empty.currentAudioStream == nil && empty.currentVideoStream == nil && empty.currentSubtitle == nil)
-    #expect(empty.volume == nil && empty.muted == nil && !empty.subtitleEnabled)
+    #expect(!inactive.last && inactive.next == nil && inactive.source == nil && inactive.quality == nil)
+    let away = try decodeFixture("player-away", as: PlayerState.self)
+    #expect(away.away && !away.active && away.volume == nil && away.muted == nil)
+    let web = try decodeFixture("player-web", as: PlayerState.self)
+    #expect(web.active && web.speed == 0 && web.source == .web && web.quality == "1080p" && web.next == nil)
+    #expect(web.currentAudioStream == nil && web.currentVideoStream == nil && web.currentSubtitle == nil)
+    #expect(!web.subtitleEnabled)
 }
 
 @Test func metadataReportsDeviceKeyAuthenticationAndLANAccess() throws {

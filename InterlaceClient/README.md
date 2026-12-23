@@ -1,6 +1,6 @@
 # InterlaceClient
 
-Interlace's `/api` contract for iOS, macOS, and watchOS. Requires Swift 6 and OS 26.
+Interlace's `/api` contract for iOS 27, watchOS 27 and macOS 26, in Swift 6.
 
 ```swift
 import InterlaceClient
@@ -25,9 +25,16 @@ call its `HTTPTransport.perform(_:)`, and send the encoded `InterlaceResponse`
 back. Requests contain no endpoint; the phone supplies its own.
 Transports return non-2xx statuses unchanged; the client maps them to typed errors.
 
+`events()` follows the server over one connection: the player, the downloads and the catalog's revision come at
+once and again whenever they change. It ends by throwing when the connection drops, and the app follows again after a
+moment. It needs an `EventTransport`, which `HTTPTransport` is; a watch relay asks for `player()` instead.
+The server says nothing while a film just plays on: `PlayerState.position(at:)` runs its clock from the last word.
+`play(path:people:position:)` and `stream(url:quality:)` return once it is on, and throw when the TV cannot play it.
+
 `catalog()` and `art(titleID:kind:)` fetch titles and images; `progress(path:)` reads everyone's bookmark in a file and `saveProgress(path:position:duration:people:sitting:)` moves those of the people watching; `play(path:people:position:)` and `setPeople(_:)` say who is watching the TV. `markWatched(titleID:)` and `markUnwatched(titleID:)` finish or clear a whole title; `deleteTitle(titleID:)` deletes its files. `addBookmark(titleID:)` and `removeBookmark(titleID:)` make a title the key's person's or not. `subtitleChoice(path:)` and `saveSubtitleChoice(path:choice:)` read and store the subtitle picked for a file.
 Every call that changes the catalog returns the new one, so an app shows it without reading again.
-`HTTPTransport.fileRequest(path:)` builds an authenticated request for file streaming.
+`HTTPTransport.fileRequest(path:)` builds an authenticated request for file streaming. `frame(path:at:)` gives the
+picture at one moment of a video and `strip(path:)` one picture of 60 moments, ten across and six down, both as JPEG.
 Only `HTTPTransport` streams files; a watch relay cannot.
 
 `upload(fileURL:to:fileName:progress:)` requires `FileUploadTransport`, which `HTTPTransport`
@@ -48,7 +55,7 @@ the catalog leaves out a title it cannot decode, and a subtitle choice of a newe
 kind reads as none. An error status without a string `detail` reads as a plain
 sentence, never the server's JSON. Library directory sizes are absent; inactive player fields
 default to zero/empty, and Kodi's empty current-stream objects become nil. Volume
-and mute remain optional because Kodi's application properties can be null.
+and mute are optional because nobody knows them while Kodi is away.
 Request arguments are sent unchanged; validation and path policy belong to the
 server. Stream quality defaults to `1080p`, matching `StreamIn`.
 
