@@ -22,7 +22,7 @@ import Testing
     #expect(movieFile.episodeOverview == nil && movieFile.airDate == nil && movieFile.runtime == nil)
     #expect(!movieFile.still && !movieFile.strip && movieFile.media == nil)
     #expect(movieFile.download == nil && !movieFile.extra)
-    #expect(movieFile.subtitles.isEmpty && movieFile.progress.isEmpty)
+    #expect(movieFile.subtitles.isEmpty && movieFile.progress.isEmpty && movieFile.chinese == nil)
 
     let show = catalog.titles[1]
     let showID = "The.Office.US.S02.1080p.BluRay.x265-RARBG"
@@ -65,6 +65,7 @@ import Testing
     let subtitleName = "The.Office.US.S02E01.1080p.BluRay.x265-RARBG-cn.srt"
     #expect(subtitle.path == "/downloads/\(showID)/\(subtitleName)" && subtitle.id == subtitle.path)
     #expect(subtitle.name == subtitleName && subtitle.label == "cn")
+    #expect(episode.chinese == ChineseSubtitle(source: .supplied, by: nil, path: nil, error: nil))
     let progress = try #require(episode.progress["ding"])
     #expect(episode.progress.count == 1 && progress.position == 754.2 && progress.duration == 1320)
     #expect(!progress.finished && progress.updated == 1763337600)
@@ -214,6 +215,8 @@ func catalogMediaDecodesHDRAndStreamMetadata(rawValue: String, hdr: HDRFormat) t
     #expect(downloads[0].progress == 50 && downloads[0].speed == 1048576 && downloads[0].left == 4096)
     #expect(downloads[0].status == .downloading && downloads[0].title == "The Office" && downloads[0].season == 2)
     #expect(downloads[0].titleId == downloads[0].name)
+    #expect(downloads[0].files.map(\.share) == [1, 0.4] && downloads[0].files[1].size == 735051776)
+    #expect(downloads[0].files[0].path.hasSuffix("S02E01.1080p.BluRay.x265-RARBG.mkv") && downloads[1].files.isEmpty)
     #expect(downloads[1].status == .failed && downloads[1].error == "There is nothing behind that link")
     #expect(!downloads[1].isTorrent && downloads[1].total == 0 && downloads[1].left == nil)
     #expect(downloads[1].titleId == nil && downloads[1].title == downloads[1].name && downloads[1].season == nil)
@@ -222,6 +225,19 @@ func catalogMediaDecodesHDRAndStreamMetadata(rawValue: String, hdr: HDRFormat) t
     let subtitle = try decodeFixture("subtitle-upload", as: SubtitleUploadResponse.self)
     #expect(subtitle.ok && subtitle.filename == "Episode.en.srt" && !subtitle.activated)
     #expect(subtitle.path == "/downloads/Series/Episode.en.srt" && subtitle.label == "en")
+}
+
+@Test func chineseSubtitlesDecode() throws {
+    let jobs = try decodeFixture("subtitles", as: [SubtitleJob].self)
+    #expect(jobs.map(\.stage) == [.translating, .waiting] && jobs.map(\.share) == [0.43, 0])
+    #expect(jobs[1].id == jobs[1].path && jobs[1].titleId == "Unmatched.1080p.mkv")
+    func decode(_ json: String) throws -> ChineseSubtitle { try JSONDecoder().decode(ChineseSubtitle.self, from: Data(json.utf8)) }
+    let made = try decode(#"{"source":"translated","by":"Opus 5.6","path":"/downloads/Film.zh.srt","error":null}"#)
+    #expect(made == ChineseSubtitle(source: .translated, by: "Opus 5.6", path: "/downloads/Film.zh.srt", error: nil))
+    let none = try decode(#"{"source":null,"by":null,"path":null,"error":"There is nothing to translate it from"}"#)
+    #expect(none.source == nil && none.error == "There is nothing to translate it from")
+    #expect(try decode(#"{"source":"heard","by":null,"path":null,"error":null}"#).source == .other)
+    #expect(try JSONDecoder().decode(SubtitleJob.Stage.self, from: Data(#""listening""#.utf8)) == .other)
 }
 
 @Test func streamFixtureDecodes() throws {

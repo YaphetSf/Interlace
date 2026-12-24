@@ -1,26 +1,18 @@
-"""Subtitle files from a phone, kept as UTF-8."""
+"""Which subtitle a video is seen with, and those from a phone, kept as UTF-8."""
 
-import codecs
 import re
 import secrets
 import time
+from collections.abc import Sequence
 from pathlib import Path
 
-from charset_normalizer import from_bytes
-
+import bookmarks
 import config
+import library
+from cues import decode
 from library import SUBTITLE_SUFFIXES
 
 _DAY = 86400
-_BOMS = (
-    # UTF-32 comes first: its mark begins with that of UTF-16.
-    (codecs.BOM_UTF32_LE, "utf-32"),
-    (codecs.BOM_UTF32_BE, "utf-32"),
-    (codecs.BOM_UTF16_LE, "utf-16"),
-    (codecs.BOM_UTF16_BE, "utf-16"),
-)
-# Hong Kong's Big5 also reads Taiwan's, with the characters Windows adds to that.
-_OTHERS = ["gb18030", "big5hkscs", "cp1252"]
 # The language a subtitle file's name ends in, with a region or a second one: zh-Hans, pt-BR, chs&eng. Chinese releases
 # name it in Chinese, so a word that is not ASCII counts.
 _LANGUAGE = re.compile(
@@ -35,35 +27,13 @@ _LANGUAGE = re.compile(
 )
 
 
-def _encoding(raw: bytes) -> str:
-    for bom, encoding in _BOMS:
-        if raw.startswith(bom):
-            return encoding
-    sample = raw[:512]
-    if len(sample) >= 16:
-        even = sample[::2].count(0) / len(sample[::2])
-        odd = sample[1::2].count(0) / len(sample[1::2])
-        if odd > 0.3 and even < 0.05:
-            return "utf-16-le"
-        if even > 0.3 and odd < 0.05:
-            return "utf-16-be"
+def choice(people: Sequence[str], video: Path) -> dict | None:
+    """What these people see a video of the library with; None when nobody has chosen and it has no Chinese one."""
     try:
-        raw.decode()
-        return "utf-8-sig"
-    except UnicodeDecodeError:
-        # Only the lines beyond ASCII tell anything, and they can be few.
-        foreign = b"\n".join(line for line in raw.splitlines() if not line.isascii())
-        if (best := from_bytes(foreign, cp_isolation=_OTHERS).best()) is None:
-            raise
-        return best.encoding
-
-
-def decode(raw: bytes) -> str:
-    """The text of a subtitle file; UnicodeError when it holds none."""
-    text = raw.decode(_encoding(raw))
-    if "\0" in text:
-        raise UnicodeError("Text holds no NUL")
-    return text
+        files = library.scan_title(bookmarks.title_id(video))["files"]
+    except library.NotFound:
+        files = []
+    return bookmarks.subtitle_choice(people, video, files)
 
 
 def _label(name: str, video: Path | None) -> str:

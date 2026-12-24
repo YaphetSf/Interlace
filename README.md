@@ -58,6 +58,8 @@ Kodi, or the filesystem.
 
 - Add downloads by magnet/URL or `.torrent` upload; pause, resume, remove
 - A catalog of films and seasons with TMDB's artwork; films and subtitles sent from the phone; deleting
+- A subtitle in Chinese and the film's language for every film and episode by itself: with its own Chinese, else with a
+  fansub's that fits, else with a translation
 - Playback: pause, jump, stop, stop after this episode, volume, mute
 - The phones hear of what the TV does as it does it, whoever did it
 - Single pictures and a strip of 60 out of every video, HDR shown as SDR
@@ -74,6 +76,7 @@ Kodi, or the filesystem.
 |---|---|
 | Backend | FastAPI + httpx (Python 3.14) |
 | Services | aria2 and interlace as systemd user services |
+| Chinese subtitles | ffmpeg, Xunlei's subtitle library, OpenSubtitles, Claude through Incandenza's hub |
 | Client | Incandenza via the `InterlaceClient/` Swift package |
 
 ## Project layout
@@ -88,7 +91,12 @@ backend/
   config.py           env-backed configuration
   downloads.py        what is on its way, and how much of it has arrived
   library.py          catalog scanning and metadata cache
-  subtitles.py        subtitle files from a phone: their encoding, name and place
+  subtitles.py        which subtitle a video is seen with; files from a phone, their name and place
+  chinese.py          a Chinese subtitle for every video: which it has, and the job that makes the others
+  dialogue.py         what is said in a video and when, from its own subtitle or its sound
+  fansubs.py          subtitles other people have made, and which of them fits a video
+  translator.py       Claude's Chinese for a video's dialogue, through Incandenza's hub
+  cues.py             subtitle files as cues: reading, writing, two languages together
   bookmarks.py        where each person is in what, and who they watch it with
   tv.py               what is on the TV, who is watching it, and their bookmarks
   playlist.py         what the TV plays after a file
@@ -148,6 +156,8 @@ curl -H "Authorization: Bearer $INCANDENZA_KEY" http://<lan-ip>:8000/api/catalog
 | `DATA_DIR` | database (`library.db`), art cache, frames and strips; defaults to `~/.local/share/interlace` |
 | `TMDB_TOKEN` | TMDB API Read Access Token; empty serves parsed titles without art |
 | `TMDB_LANGUAGE` | TMDB metadata language (default `en-US`) |
+| `HUB_URL` | Incandenza's hub, which has Claude translate; without it and its key a video waits until a fansub's fits |
+| `HUB_KEY` | this machine's device key, granted `translate` |
 | `YT_DLP_PATH` | optional yt-dlp executable override; defaults to the installed Python module |
 | `STREAM_COOKIES_FILE` | optional Netscape cookies file for authenticated sites |
 | `STREAM_IMPERSONATE` | the browser yt-dlp passes for (default `chrome`) |
@@ -197,7 +207,12 @@ file-allocation=falloc
 seed-time=0
 save-session=/home/you/.aria2/aria2.session
 input-file=/home/you/.aria2/aria2.session
+bt-save-metadata=true
+bt-load-saved-metadata=true
 ```
+
+The last two keep what a magnet link stands for. Without them aria2 has to ask for it again after a restart, and until
+somebody answers the download has no title and no files.
 
 Avoid `force-save=true`: it leaves the `.aria2` control files of completed
 downloads, and the catalog takes a file that has one for one still arriving.
@@ -245,6 +260,13 @@ An error is `{"detail": "<a sentence for a person>"}`; only a malformed request 
     "progress": 50.0,
     "speed": 1048576,
     "left": 4096,
+    "files": [
+      {
+        "path": "/downloads/The.Office.US.S02.1080p.BluRay.x265-RARBG/The.Office.US.S02E01.1080p.BluRay.x265-RARBG.mkv",
+        "size": 734003200,
+        "share": 0.43
+      }
+    ],
     "is_torrent": true,
     "error": null
   }
@@ -257,10 +279,11 @@ place, under another `gid`.
 
 | Field | Rule |
 |---|---|
-| `titleId`, `title`, `season` | the title it brings, by the catalog's `id`, `title` and `season`; the catalog holds it once a file of it is on disk. `titleId` and `season` are null and `title` is `name` when there is no video in it, or as long as nobody has answered for a link; `name` is then what the link calls it, `Magnet link` when it doesn't |
+| `titleId`, `title`, `season` | the title it brings, by the catalog's `id`, `title` and `season`; the catalog holds it from then on, but no more once it has `failed` with nothing on the disk. `titleId` and `season` are null and `title` is `name` when there is no video in it, or as long as nobody has answered for a link; `name` is then what the link calls it, `Magnet link` when it doesn't |
 | `status` | `downloading`, `waiting`, `paused` or `failed` |
 | `progress` | percent |
 | `left` | seconds until it is whole at the present `speed` (bytes per second); null when that cannot be told |
+| `files` | the videos it brings, in the catalog's order and by its `path`, each with its `size` in bytes and the `share` of it that has arrived, 0 to 1; `[]` when there is none, or as long as nobody has answered for a link |
 | `error` | why it failed, as a sentence |
 
 - `POST /api/downloads` — `{"uri"}`; adds a magnet or HTTP link and answers with its `gid`
@@ -289,8 +312,9 @@ same label again replaces it. That of a web video is kept in `DATA_DIR/subtitles
 
 Every visible top-level entry of `DOWNLOAD_DIR` that is or holds a video is one
 title: a show when any of its videos is named `SxxEyy`, otherwise a movie. Hidden
-entries (leading `.`) and `sample` videos are left out. A title is there from the
-moment its download is, under the name its entry gives; what TMDB (with
+entries (leading `.`) and `sample` videos are left out. A title is there with all
+its files from the moment aria2 knows their names, also when nothing of it is on the
+disk yet, under the name its entry gives; what TMDB (with
 `TMDB_TOKEN`) and `ffprobe` say about it is fetched in the background, so the
 catalog waits for neither.
 
@@ -347,6 +371,7 @@ catalog waits for neither.
             "audio": [{"codec": "aac", "channels": 2, "language": "eng", "title": null, "atmos": false, "default": true}],
             "subtitles": [{"index": 2, "codec": "subrip", "language": "eng", "title": "English", "forced": false}]
           },
+          "chinese": {"source": "supplied", "by": null, "path": null, "error": null},
           "subtitles": [
             {
               "path": "/downloads/The.Office.US.S02.1080p.BluRay.x265-RARBG/The.Office.US.S02E01.1080p.BluRay.x265-RARBG-cn.srt",
@@ -382,7 +407,7 @@ finished before their files went.
 | `cast` | TMDB's billing order, at most twelve; `profile` is whether `/api/art` has the person's photo |
 | `episodeOverview`, `airDate`, `still` | the episode's TMDB overview, air date (`YYYY-MM-DD`) and whether `/api/art` has its still; null / false for files that are not a matched episode |
 | `media` | what `ffprobe` reads from the file, cached by path, size and mtime; null until the file has been probed or when probing fails. `hdr` is `dolbyVision`, `hdr10plus`, `hdr10`, `hlg` or null, the best the file carries; `language` is the stream's ISO 639-2 tag or null; `atmos` marks a Dolby Atmos (TrueHD or E-AC-3 JOC) track; a subtitle's `index` is that of its stream in the file |
-| `added` | the mtime of its newest video, Unix seconds |
+| `added` | the mtime of its newest video, Unix seconds; 0 as long as none of them is on the disk |
 | `people` | how far everyone is, in registry order: `state` is `want` until they play it, `watching` until they finish it, then `watched`, and null when it is not theirs; `since` is when they put it there or last played it, Unix seconds; `next` is the file to go on with: the one they played last, else the next unfinished one, and the first once all are finished; null while that file is still arriving. A title's `extra` files do not count |
 | `company` | the ids of everyone who was watching the last time the caller watched it, on the TV and on a device; the caller alone before that |
 | `screen` | what the caller last watched it on, `tv` or `device`; null before that |
@@ -393,6 +418,7 @@ finished before their files went.
 | `season`, `episode` | from `SxxEyy`, null otherwise |
 | `lastEpisode` | the last episode of a double-episode file (`S03E12E13`, `S03E12-E13`, `S03E12-13` give 13), null otherwise; such a file's `episodeTitle` joins its episodes' titles with ` / ` and its `runtime` sums theirs |
 | `subtitles` | `.srt .ass .ssa .vtt` files named after the video, beside it or in a folder `Subs` or `Subtitles` there; `label` is what sits between the video's stem and the extension, leading `.`, `-`, `_` and spaces stripped, `""` when nothing is left. Then all that lie in `Subs/<the video's stem>/`, and in `Subs/` itself when no other video is beside this one; their `label` is their name without its leading number, so `2_English.srt` and `3_English.srt` are `English` and `English 2` |
+| `chinese` | where its Chinese subtitle is from, see [Chinese subtitles](#chinese-subtitles); null while that is not known, for an `extra` file and for a film in Chinese |
 | `progress` | the bookmark of everyone who has one in the file, by person |
 
 - `GET /api/art?id=<title id>&kind=poster|backdrop|logo` — the title's cached image:
@@ -411,7 +437,8 @@ Every call below that changes the catalog returns it, as `GET /api/catalog` does
 
 ### Bookmarks
 
-A title is a person's once they want to watch it, play it or mark it watched.
+A title is a person's once they want to watch it, play it or mark it watched. One that is still to come counts as on
+disk, here and under [Watched and deleting](#watched-and-deleting).
 
 - `POST /api/bookmark` — `{"id"}`; the caller wants to watch a title on disk
 - `DELETE /api/bookmark` — `{"id"}`; takes the caller's bookmark out, and forgets where they were in the title
@@ -472,6 +499,43 @@ missing file 404.
   the caller's when none are named, under the rules above. `sitting` is any id the player gives one opening of the
   file. Times are seconds; `finished` is `position >= 0.9 × duration`; `updated` is the server's Unix time
 
+### Chinese subtitles
+
+Every film and episode gets a subtitle in Chinese and its own language by itself once its file is whole, one after the
+other, whoever watches meanwhile. The first Chinese of these that there is counts, and the catalog names it in the
+file's `chinese`:
+
+| `source` | The Chinese | `by` |
+|---|---|---|
+| `embedded` | a track of the film | null |
+| `supplied` | a file that came with it, or that somebody added | null |
+| `fansub` | one from Xunlei's subtitle library, chosen by how it fits the film | the fansub's name, null when the file does not say |
+| `translated` | the film's own dialogue, translated by Claude | the model, as `Opus 5.6` |
+| null | none to be had, and `error` says why in a sentence; it is tried again another day | null |
+
+`path` is the file that was made for it, one of the file's `subtitles`: the Chinese and below it what the film says.
+What the Chinese passes over is translated. The Chinese is the larger of the two on the TV, by tags in braces that
+whoever draws the lines in another way leaves out. `path` is null when a track of the film or a file that came with it
+is shown as it is: until the other is made, and for good when it has both languages already or is pictures. It also
+stays as it is while the film's own words are nowhere to be had as text, and a fansub's is in Chinese only then.
+
+The file is `<the video's name>.zh.srt`, or `<the video's name>.zh-Hans.srt` where one that came with the film is called
+that; none is written over. When somebody deletes it, the film's own Chinese takes its place as it is, a translation
+that of a fansub's, and nothing that of a translation.
+
+It is what is shown until somebody chooses otherwise. A choice made while there was no Chinese yet does not count
+against it.
+
+The `subtitles` event tells of those on their way, in the order they are made:
+
+```json
+[{"path": "/downloads/…/The.Office.US.S02E01.1080p.BluRay.x265-RARBG.mkv", "titleId": "The.Office.US.S02.1080p.BluRay.x265-RARBG", "stage": "translating", "share": 0.43}]
+```
+
+`stage` is `waiting` while another one's turn comes first or somebody does not answer, `finding` while the film's own
+track is read and a fansub's looked for, then `translating`; `share` is how far that stage is, 0 to 1. A film with a
+Chinese of its own is among them while the film's words are put under that.
+
 ### Subtitle choice
 
 The subtitle a person picked for a file, with the same `path` rules as progress.
@@ -484,7 +548,7 @@ The subtitle a person picked for a file, with the same `path` rules as progress.
 | `{"kind": "stream", "index": 3, "language": "eng"}` | the embedded subtitle stream at this container stream index; `language` is optional |
 
 - `GET /api/subtitle-choice?path=` — `{"path", "subtitle"}`: the file's own choice, else the latest made for
-  another file of the same title, else `null`
+  another file of the same title, else its Chinese subtitle, else `null`
 - `POST /api/subtitle-choice` — `{"path", "subtitle"}`; stores and returns it
 
 ### Files
@@ -506,8 +570,9 @@ video. They stay in `DATA_DIR/strips` as long as their video is there, the lates
 ### Live
 
 - `GET /api/events` — server-sent events: `player` with the body of `GET /api/player`, `downloads` with that of
-  `GET /api/downloads`, `catalog` with `{"revision": n}`. One of each comes at once and another whenever that part has
-  changed; a comment every 15 s shows that the connection still stands
+  `GET /api/downloads`, `subtitles` with the [Chinese subtitles](#chinese-subtitles) on their way, `catalog` with
+  `{"revision": n}`. One of each comes at once and another whenever that part has changed; a comment every 15 s shows
+  that the connection still stands
 
 A phone counts a film's seconds itself. A `player` event comes when something starts, stops, jumps, pauses or is set
 otherwise, not because time passes.
@@ -526,7 +591,8 @@ later start or a stop calls off the one under way, which answers 409.
 A library video is followed by the later ones of its title in the catalog's order, up to the first that is still
 arriving; `extra` files neither follow nor are followed. Whoever is watching stays with it: their bookmarks move on
 through these files, also when one is picked at the TV and when Kodi or this service starts anew, until something else
-plays or nothing has for 30 s. So does the subtitle one of them chose or sent.
+plays or nothing has for 30 s. So does the subtitle one of them chose or sent. Where nobody has, a library video is
+shown with its [Chinese subtitle](#chinese-subtitles), also with one that is made while it plays.
 
 - `GET /api/player` — what is on
 
@@ -542,7 +608,7 @@ plays or nothing has for 30 s. So does the subtitle one of them chose or sent.
 | `last` | whether the TV stops after this file |
 | `next` | the file that follows by itself, `{"path", "title", "season", "episode", "episodeTitle"}`, or null |
 | `audiostreams`, `videostreams` | as Kodi has them, `currentaudiostream` and `currentvideostream` too |
-| `subtitles` | those Kodi has, then the files in the catalog it has not loaded, `[{"index", "language", "name"}]`; one that is deleted meanwhile is no longer there, so `index` can have gaps. `subtitleenabled` tells whether `currentsubtitle` is shown |
+| `subtitles` | those Kodi has, then the files in the catalog it has not loaded, `[{"index", "language", "name"}]`; one that is deleted meanwhile is no longer there, so `index` can have gaps. The `name` of one that was made here is its `by`, `Fansub` without that, and `Bilingual` when the Chinese in it is the film's own. `subtitleenabled` tells whether `currentsubtitle` is shown |
 
 - `POST /api/player/paused` — `{"paused"}`
 - `POST /api/player/stop` — takes off what is on, and calls off what is on its way

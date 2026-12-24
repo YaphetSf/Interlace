@@ -42,10 +42,11 @@ def offered(listed: list[dict], file: dict | None, gone: Mapping[str, int | None
         elif sidecar := files.get(entry["index"]):
             choice, path = kept(sidecar), sidecar["path"]
             # Without a language Kodi has only the bare name of the file.
-            name = name if entry["language"] else sidecar["label"]
+            name = _maker(sidecar, file) or (name if entry["language"] else sidecar["label"])
         subtitles.append(Subtitle(entry | {"name": name}, choice, path))
     for number, sidecar in enumerate(left, len(listed)):
-        shown = {"index": number, "language": "", "name": sidecar["label"]}
+        maker = _maker(sidecar, file)
+        shown = {"index": number, "language": "chi" if maker else "", "name": maker or sidecar["label"]}
         subtitles.append(Subtitle(shown, kept(sidecar), sidecar["path"], listed=False))
     return subtitles
 
@@ -66,6 +67,14 @@ def counterpart(choice: dict, subtitles: list[Subtitle]) -> Subtitle | None:
 def kept(sidecar: dict) -> dict:
     """A subtitle file of the catalog as a person's choice."""
     return {"kind": "sidecar", "label": sidecar["label"], "name": sidecar["name"]}
+
+
+def _maker(sidecar: dict, file: dict) -> str | None:
+    """Who made a subtitle that is from here, or what sets it apart from the film's own that it was made of."""
+    chinese = file["chinese"]
+    if not chinese or chinese["path"] != sidecar["path"]:
+        return None
+    return chinese["by"] or ("Fansub" if chinese["source"] == "fansub" else "Bilingual")
 
 
 def _pair(entries: list[dict], left: list[dict], file: dict | None) -> dict[int, dict]:

@@ -1,12 +1,14 @@
 """What plays on the TV, who is watching it, and what counts for them, against a Kodi that behaves like one."""
 
 import asyncio
+import time
 from contextlib import asynccontextmanager
 from types import SimpleNamespace
 
 import pytest
 
 import bookmarks
+import chinese
 import config
 import events
 import kodi_client
@@ -17,7 +19,7 @@ from stream_relay import StreamRelayError
 from stream_resolver import Input, Video
 from tv import TV, CalledOff, NotNow
 
-from .conftest import write_registry
+from .conftest import probed, subtitled, track, write_registry
 from .fake_kodi import FakeKodi, until
 
 BOTH = ["ann", "ben"]
@@ -412,7 +414,11 @@ async def test_the_phones_hear_what_is_done_at_the_tv(home, kodi, tv, told):
     await tv.play(BOTH, home.film)
     await watched_to(tv, kodi, 30)
     await asyncio.sleep(0.1)
-    for act, value in ((kodi.pause, {"speed": 0}), (lambda: kodi.seek(70), {"time": 70}), (lambda: kodi.turn(80), {"volume": 80})):
+    for act, value in (
+        (kodi.pause, {"speed": 0}),
+        (lambda: kodi.seek(70), {"time": 70}),
+        (lambda: kodi.turn(80), {"volume": 80}),
+    ):
         told.clear()
         act()
         await until(lambda value=value: told and told[-1].items() >= value.items())
@@ -519,6 +525,11 @@ async def test_stop_ends_the_sitting(home, kodi, tv):
 ENGLISH = {"index": 0, "language": "eng", "name": "(External)"}
 
 
+def chosen(person, video):
+    """What somebody chose, whatever there is in Chinese."""
+    return bookmarks.subtitle_choice([person], video, [])
+
+
 def beside(video, name):
     path = video.parent / name
     path.parent.mkdir(exist_ok=True)
@@ -552,13 +563,12 @@ async def test_a_chosen_subtitle_stays_on_for_the_next_episode(home, kodi, tv):
     await until(lambda: tv.state()["subtitles"] and len(kodi.queue) == 3)
     await tv.subtitle(0)
     for person in BOTH:
-        chosen = bookmarks.subtitle_choice(person, home.first)["subtitle"]
-        assert chosen == {"kind": "sidecar", "label": "en", "name": "Show.S01E01.en.srt"}
+        assert chosen(person, home.first) == {"kind": "sidecar", "label": "en", "name": "Show.S01E01.en.srt"}
     kodi.end()
     await until(lambda: kodi.file == str(home.second) and kodi.shown == 0 and tv.state()["subtitleenabled"])
     assert tv.state()["file"] == str(home.second)
     await tv.subtitle("off")
-    assert kodi.shown is None and bookmarks.subtitle_choice("ben", home.second)["subtitle"] == {"kind": "off"}
+    assert kodi.shown is None and chosen("ben", home.second) == {"kind": "off"}
 
 
 async def test_each_has_their_own_subtitle_whatever_kodi_shows_by_itself(home, kodi, tv, told):
@@ -598,8 +608,9 @@ async def test_one_a_phone_sent_is_the_one_chosen(monkeypatch, home, kodi, tv):
     assert await tv._kodi.add_subtitle(str(home.film), str(sent))
     await until(lambda: tv.state()["currentsubtitle"].get("index") == 1)
     assert [subtitle["language"] for subtitle in tv.state()["subtitles"]] == ["eng", "chi"]
-    chosen = {"kind": "sidecar", "label": "zh", "name": sent.name}
-    assert bookmarks.subtitle_choice("ben", home.film)["subtitle"] == chosen
+    # Kodi can say that it shows it before the TV has heard who sent it.
+    choice = {"kind": "sidecar", "label": "zh", "name": sent.name}
+    await until(lambda: chosen("ben", home.film) == choice)
 
 
 def numbers(tv):
@@ -622,7 +633,7 @@ async def test_a_subtitle_that_is_deleted_leaves_the_tv(home, kodi, tv):
     events.changed("catalog")
     assert kodi.shown is None and numbers(tv) == [1, 2] and not tv.state()["subtitleenabled"]
     # Nobody chose to have none.
-    assert bookmarks.subtitle_choice("ann", home.film)["subtitle"]["kind"] == "sidecar"
+    assert chosen("ann", home.film)["kind"] == "sidecar"
     await asyncio.sleep(0.1)
     assert numbers(tv) == [1, 2]
     with pytest.raises(NotNow, match="There is no such subtitle"):
@@ -652,6 +663,139 @@ async def test_a_subtitle_sent_again_after_it_was_deleted_is_there_again(home, k
         assert numbers(tv) == []
 
 
+async def test_the_chinese_one_is_shown_until_somebody_chooses(home, kodi, tv):
+    probed(home.film, track(2, "eng"), track(3, "chi"))
+    kodi.subtitles[str(home.film)] = [ENGLISH | {"name": ""}, {"index": 1, "language": "chi", "name": ""}]
+    await tv.play(["ann"], home.film)
+    await until(lambda: kodi.shown == 1 and tv.state()["currentsubtitle"].get("language") == "chi")
+    assert chosen("ann", home.film) is None
+    await tv.subtitle(0)
+    # What one of them chose goes before what the other did not.
+    for people, shown in ((["ben"], 1), (["ben", "ann"], 0), (["ben"], 1)):
+        await tv.play(people, home.film)
+        await until(lambda shown=shown: kodi.shown == shown)
+    # It is the same for somebody at the TV, of whom nothing is known.
+    await tv.stop()
+    kodi.remembered.clear()
+    kodi.put_on(str(home.film))
+    await until(lambda: kodi.shown == 1 and tv.state()["people"] == [])
+
+
+@pytest.fixture
+def earlier(monkeypatch):
+    """What people choose is chosen a while ago."""
+    clock = SimpleNamespace(time=lambda: time.time() - 100)
+    monkeypatch.setattr(bookmarks, "time", clock)
+
+
+async def test_one_that_is_made_for_what_is_on_is_shown(home, kodi, tv, earlier):
+    probed(home.film)
+    beside(home.film, "Film (2020).en.srt")
+    kodi.subtitles[str(home.film)] = [ENGLISH]
+    await tv.play(BOTH, home.film)
+    # There was no other then.
+    await tv.subtitle(0)
+    before = chosen("ann", home.film)
+    made = subtitled(home.film)
+    events.changed("catalog")
+    await tv.added(home.film, made)
+    assert asked(kodi, "Player.AddSubtitle") == [{"playerid": 1, "subtitle": str(made)}]
+    await until(lambda: kodi.named == 1 and tv.state()["currentsubtitle"].get("name") == "Opus 5.6")
+    state = tv.state()
+    assert [(one["language"], one["name"]) for one in state["subtitles"]] == [("eng", ""), ("chi", "Opus 5.6")]
+    assert state["subtitleenabled"]
+    # Nobody has chosen it.
+    assert chosen("ann", home.film) == before
+    # It is there for whoever watches the film from the beginning.
+    kodi.remembered[str(home.film)] = 0
+    await tv.play(BOTH, home.film)
+    await until(lambda: kodi.shown == 1)
+
+
+async def test_the_films_own_chinese_gives_way_to_the_one_with_both_languages(home, kodi, tv):
+    probed(home.film, track(2, "chi"))
+    kodi.subtitles[str(home.film)] = [{"index": 0, "language": "chi", "name": ""}]
+    await tv.play(BOTH, home.film)
+    await until(lambda: kodi.shown == 0 and tv.state()["currentsubtitle"].get("language") == "chi")
+    made = subtitled(home.film, "embedded", None)
+    events.changed("catalog")
+    await tv.added(home.film, made)
+    await until(lambda: kodi.named == 1 and tv.state()["currentsubtitle"].get("name") == "Bilingual")
+    assert [(one["language"], one["name"]) for one in tv.state()["subtitles"]] == [("chi", ""), ("chi", "Bilingual")]
+    # Whoever takes the film's own instead gets no other in its place.
+    await tv.subtitle(0)
+    await tv.added(home.film, made)
+    assert len(asked(kodi, "Player.AddSubtitle")) == 1 and kodi.shown == 0
+
+
+async def test_one_that_is_made_leaves_the_tv_alone_where_another_is_chosen(home, kodi, tv):
+    for video in (home.first, home.second, home.film):
+        probed(video)
+    # The first episode had its Chinese one when they wanted none.
+    subtitled(home.first)
+    events.changed("catalog")
+    await tv.play(BOTH, home.first)
+    await until(lambda: kodi.shown == 0)
+    await tv.subtitle("off")
+    kodi.end()
+    await until(lambda: tv.state().get("file") == str(home.second))
+    await begun(tv)
+    kodi.calls.clear()
+    for video in (home.second, home.film):
+        made = subtitled(video)
+        events.changed("catalog")
+        await tv.added(video, made)
+    await until(lambda: [subtitle["name"] for subtitle in tv.state()["subtitles"]] == ["Opus 5.6"])
+    await asyncio.sleep(0.05)
+    assert asked(kodi, "Player.AddSubtitle") == [] and kodi.shown is None
+    await tv.stop()
+    await tv.added(home.film, made)
+    assert asked(kodi, "Player.AddSubtitle") == []
+
+
+async def test_one_that_is_made_while_the_film_begins_is_shown_with_it(home, kodi, tv):
+    probed(home.film)
+    start = await under_way(kodi, tv, tv.play(BOTH, home.film))
+    made = subtitled(home.film)
+    events.changed("catalog")
+    await tv.added(home.film, made)
+    assert asked(kodi, "Player.AddSubtitle") == []
+    kodi.begin()
+    await start
+    await until(lambda: kodi.shown == 0)
+    assert asked(kodi, "Player.AddSubtitle") == [{"playerid": 1, "subtitle": str(made)}]
+
+
+async def test_a_translation_after_a_fansubs_was_deleted_is_loaded_under_the_same_name(home, kodi, tv):
+    probed(home.film)
+    await tv.play(BOTH, home.film)
+    for source, by in (("fansub", "霧港字幕组"), ("translated", "Opus 5.6")):
+        made = subtitled(home.film, source, by)
+        events.changed("catalog")
+        # Also when the TV has looked at the catalog by then.
+        await until(lambda: tv._revision == events.revision)
+        await tv.added(home.film, made)
+        # Kodi says a moment later that it shows it.
+        await until(lambda by=by: kodi.named == 0 and tv.state()["currentsubtitle"].get("name") == by)
+        assert numbers(tv) == [0]
+        await tv.leave_subtitle(made)
+        made.unlink()
+        chinese.refuse(made)
+        events.changed("catalog")
+        assert numbers(tv) == [] and kodi.shown is None
+    assert asked(kodi, "Player.AddSubtitle") == [{"playerid": 1, "subtitle": str(made)}] * 2
+
+
+async def test_a_kodi_that_does_not_load_it_is_no_harm(home, kodi, tv):
+    probed(home.film)
+    await tv.play(BOTH, home.film)
+    kodi.refuse["Player.AddSubtitle"] = 1
+    made = subtitled(home.film)
+    events.changed("catalog")
+    await tv.added(home.film, made)
+    assert kodi.shown is None and tv.state()["active"]
+
+
 async def test_what_kodi_shows_by_itself_it_says_a_second_later(monkeypatch, home, kodi, tv):
     monkeypatch.setattr(following, "LOOK", 10)
     monkeypatch.setattr(following, "RETRY", 0.1)
@@ -667,7 +811,16 @@ async def test_what_kodi_shows_by_itself_it_says_a_second_later(monkeypatch, hom
 async def test_the_next_subtitle_and_the_one_before(home, kodi, tv):
     kodi.subtitles[str(home.film)] = [ENGLISH, ENGLISH | {"index": 1}, ENGLISH | {"index": 2}]
     await tv.play(BOTH, home.film)
-    for value, shown in (("on", 0), ("next", 1), ("next", 2), ("next", 0), ("previous", 2), ("on", 2), ("off", None), ("next", 0)):
+    for value, shown in (
+        ("on", 0),
+        ("next", 1),
+        ("next", 2),
+        ("next", 0),
+        ("previous", 2),
+        ("on", 2),
+        ("off", None),
+        ("next", 0),
+    ):
         await tv.subtitle(value)
         assert kodi.shown == shown and tv.state()["currentsubtitle"].get("index") == shown
     await tv.subtitle("off")
@@ -762,7 +915,7 @@ async def test_a_web_video_has_its_name_and_quality(home, kodi, tv, web):
 
 async def test_a_relay_is_replaced_to_jump(kodi, tv, web):
     await tv.stream("https://site.example/two", "1080p")
-    first, = FakeRelay.opened
+    (first,) = FakeRelay.opened
     await begun(tv)
     kodi.time = 10
     await until(lambda: tv.state()["time"] == near(10))

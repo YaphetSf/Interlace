@@ -8,7 +8,7 @@ import pytest
 
 import config
 from app import app
-from subtitles import decode
+from cues import decode
 
 from .conftest import DEVICE_KEY
 

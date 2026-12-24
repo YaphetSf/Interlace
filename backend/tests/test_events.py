@@ -9,11 +9,16 @@ import pytest
 import uvicorn
 
 import app as api
+import chinese
 import config
 import events
+import fansubs
 import kodi_client
+from cues import Cue
+from dialogue import Dialogue
+from tv import TV
 
-from .conftest import DEVICE_KEY, write_registry
+from .conftest import DEVICE_KEY, probed, write_registry
 from .fake_kodi import FakeKodi, until
 
 
@@ -25,15 +30,15 @@ async def test_everything_at_once_and_then_what_changes():
             heard.append(name)
 
     task = asyncio.create_task(listen())
-    await until(lambda: heard == ["player", "downloads", "catalog"])
+    await until(lambda: heard == ["player", "downloads", "subtitles", "catalog"])
     heard.clear()
     # Twice before it is read is once.
-    for name in ("player", "downloads", "player"):
+    for name in ("player", "downloads", "player", "subtitles"):
         events.changed(name)
-    await until(lambda: len(heard) == 2)
-    await asyncio.to_thread(events.changed, "catalog")
     await until(lambda: len(heard) == 3)
-    assert heard == ["player", "downloads", "catalog"]
+    await asyncio.to_thread(events.changed, "catalog")
+    await until(lambda: len(heard) == 4)
+    assert heard == ["player", "downloads", "subtitles", "catalog"]
     task.cancel()
     await asyncio.gather(task, return_exceptions=True)
     assert events._listeners == set()
@@ -41,8 +46,8 @@ async def test_everything_at_once_and_then_what_changes():
 
 def test_only_the_catalog_is_counted():
     before = events.revision
-    events.changed("player")
-    events.changed("downloads")
+    for name in ("player", "downloads", "subtitles"):
+        events.changed(name)
     assert events.revision == before
     events.changed("catalog")
     assert events.revision == before + 1
@@ -54,8 +59,12 @@ async def server(monkeypatch, tmp_path):
     monkeypatch.setattr(config, "DOWNLOAD_DIR", tmp_path)
     monkeypatch.setattr(config, "DATA_DIR", tmp_path / "data")
     monkeypatch.setattr(kodi_client, "AGAIN", 0.02)
+    monkeypatch.setattr(chinese, "LOOK", 0.02)
     kodi = FakeKodi()
     monkeypatch.setattr(kodi_client, "PORT", await kodi.start())
+    # A lock stays with the event loop it was first waited for in, and every test has one of its own.
+    monkeypatch.setattr(api, "kodi", kodi_client.Kodi())
+    monkeypatch.setattr(api, "tv", TV(api.kodi))
     server = uvicorn.Server(uvicorn.Config(api.app, port=0, log_level="warning", timeout_graceful_shutdown=1))
     task = asyncio.create_task(server.serve())
     await until(lambda: server.started)
@@ -115,6 +124,43 @@ async def test_one_connection_carries_what_every_part_answers(server, monkeypatc
         assert await phone.hears("player", volume=80) == (await phone.get("/api/player")).json()
     # A connection that is silent for longer than the phones wait has to be a broken one.
     assert fastapi.sse._PING_INTERVAL <= 15
+
+
+async def test_a_chinese_subtitle_is_made_while_the_phones_look_on(server, monkeypatch, tmp_path):
+    url, kodi = server
+    film, begun, go = tmp_path.resolve() / "Film.2020.mkv", asyncio.Event(), asyncio.Event()
+
+    async def of(video, media, subtitles, original, hear, own):
+        assert (video, media["duration"], subtitles) == (film, 100, [])
+        hear(0.5)
+        begun.set()
+        await go.wait()
+        words = [Cue(1, 3, "Fine.")]
+        return Dialogue(words, words, "eng")
+
+    async def find(film, dialogue, hear):
+        return fansubs.Fansub([Cue(1, 3, "行吧")], "霧港字幕组")
+
+    monkeypatch.setattr("dialogue.of", of)
+    monkeypatch.setattr("fansubs.find", find)
+    async with Phone(url) as phone:
+        assert await phone.hears("subtitles") == []
+        film.write_bytes(b"film")
+        probed(film)
+        kodi.films[str(film)] = 100
+        assert (await phone.post("/api/play", json={"path": str(film)})).status_code == 200
+        async with asyncio.timeout(3):
+            await begun.wait()
+            while not (told := await phone.hears("subtitles")) or told[0]["share"] == 0:
+                pass
+        assert told == [{"path": str(film), "titleId": film.name, "stage": "finding", "share": 0.4}]
+        go.set()
+        assert await phone.hears("subtitles") == []
+        [title] = (await phone.get("/api/catalog")).json()["titles"]
+        made = {"source": "fansub", "by": "霧港字幕组", "path": str(film.with_name("Film.2020.zh.srt")), "error": None}
+        assert title["files"][0]["chinese"] == made
+        # It is on the TV as well, where the film plays.
+        await until(lambda: api.tv.state()["currentsubtitle"].get("name") == "霧港字幕组")
 
 
 async def test_kodi_goes_and_comes_back(server, tmp_path):

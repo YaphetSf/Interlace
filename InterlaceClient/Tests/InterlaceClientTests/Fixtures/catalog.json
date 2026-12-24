@@ -43,6 +43,7 @@
           "strip": false,
           "media": null,
           "subtitles": [],
+          "chinese": null,
           "progress": {}
         }
       ]
@@ -99,6 +100,9 @@
               "label": "cn"
             }
           ],
+          "chinese": {
+            "source": "supplied", "by": null, "error": null, "path": null
+          },
           "progress": {
             "ding": {"position": 754.2, "duration": 1320.0, "finished": false, "updated": 1763337600}
           }
@@ -120,6 +124,7 @@
           "strip": false,
           "media": null,
           "subtitles": [],
+          "chinese": null,
           "progress": {}
         }
       ]

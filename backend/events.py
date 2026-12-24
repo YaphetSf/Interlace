@@ -7,7 +7,7 @@ import time
 from collections.abc import AsyncIterator
 
 # What a phone follows, in the order it first gets it.
-PARTS = ("player", "downloads", "catalog")
+PARTS = ("player", "downloads", "subtitles", "catalog")
 
 # Counts the catalog's changes. It starts at the clock, so a restart never gives a number twice.
 revision = int(time.time() * 1000)

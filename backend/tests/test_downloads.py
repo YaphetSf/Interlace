@@ -1,5 +1,7 @@
 import asyncio
 import hashlib
+import re
+from pathlib import Path
 from types import SimpleNamespace
 
 import httpx
@@ -7,6 +9,7 @@ import pytest
 
 import config
 import downloads
+import events
 import library
 
 from .fake_aria2 import SPEED, FakeAria2
@@ -74,6 +77,17 @@ def season(aria2, status="active") -> dict:
     return aria2.torrent("season", status, SHOW, HASH, files)
 
 
+def named(aria2, status="waiting") -> dict:
+    """The season before aria2 has begun with it: there is only the torrent file on the disk."""
+    files = {"Slow.Horses.S02E01.mkv": (0, 1000), "Slow.Horses.S02E02.mkv": (0, 1000), "info.nfo": (0, 10)}
+    (aria2.root / "0123.torrent").write_bytes(TORRENT)
+    return aria2.torrent("season", status, SHOW, HASH, files)
+
+
+def catalog(client) -> list[dict]:
+    return client.get("/api/catalog").json()["titles"]
+
+
 def test_a_season_on_its_way_is_listed_as_the_title_it_will_be(client, aria2):
     season(aria2)
     assert listed(client) == [
@@ -89,6 +103,10 @@ def test_a_season_on_its_way_is_listed_as_the_title_it_will_be(client, aria2):
             "progress": 69.7,
             "speed": SPEED,
             "left": 6,
+            "files": [
+                {"path": f"{aria2.root}/{SHOW}/Slow.Horses.S02E01.mkv", "size": 1000, "share": 1},
+                {"path": f"{aria2.root}/{SHOW}/Slow.Horses.S02E02.mkv", "size": 1000, "share": 0.4},
+            ],
             "is_torrent": True,
             "error": None,
         }
@@ -102,6 +120,85 @@ def test_a_season_on_its_way_is_listed_as_the_title_it_will_be(client, aria2):
             "INSERT INTO matches (title_id, tmdb_id, title, looked_up) VALUES (?, 95480, 'Slow Horses!', 0)", (SHOW,)
         )
     assert listed(client)[0]["title"] == client.get("/api/catalog").json()["titles"][0]["title"] == "Slow Horses!"
+
+
+def test_the_videos_of_a_download_are_told_as_they_arrive(client, aria2):
+    names = ["Extras", "Slow.Horses.S02E10", "Slow.Horses.S02E02", "Sample/sample", "Slow.Horses.S01E09", ".pad/pad"]
+    files = {f"{name}.mkv": (0, 1000) for name in names} | {"Slow.Horses.S02E02.srt": (0, 10)}
+    download = aria2.torrent("season", "active", SHOW, HASH, files)
+
+    def shares() -> list[tuple[str, int, float]]:
+        [item] = listed(client)
+        return [(Path(file["path"]).stem, file["size"], file["share"]) for file in item["files"]]
+
+    order = ["Slow.Horses.S01E09", "Slow.Horses.S02E02", "Slow.Horses.S02E10", "Extras"]
+    assert shares() == [(name, 1000, 0) for name in order]
+    [title] = catalog(client)
+    assert [file["path"] for file in title["files"]] == [file["path"] for file in listed(client)[0]["files"]]
+
+    revision = events.revision
+    download["files"][2]["completedLength"] = "250"
+    assert shares()[1] == ("Slow.Horses.S02E02", 1000, 0.25)
+    # The catalog is not read again for it, and says the same when it is.
+    assert events.revision == revision
+    assert [file["download"] for file in catalog(client)[0]["files"]] == [0, 0.25, 0, 0]
+
+
+@pytest.mark.parametrize("status", ["waiting", "paused"])
+def test_a_season_that_has_not_begun_is_in_the_catalog(client, aria2, status):
+    (aria2.root / FILM).write_bytes(b"film")
+    named(aria2, status)
+    listed(client)
+    title, film = catalog(client)
+    assert film["id"] == FILM
+    assert [title[key] for key in ("id", "kind", "title", "season", "added")] == [SHOW, "show", "Slow Horses", 2, 0]
+    for number, file in enumerate(title["files"], 1):
+        assert file["path"] == f"{aria2.root}/{SHOW}/Slow.Horses.S02E0{number}.mkv"
+        assert (file["episode"], file["size"], file["download"]) == (number, 1000, 0)
+        assert (file["media"], file["strip"], file["chinese"], file["subtitles"]) == (None, False, None, [])
+    assert len(title["files"]) == 2
+
+
+def test_a_season_is_whole_in_the_catalog_before_all_its_files_are_there(client, aria2):
+    named(aria2, "active")
+    put(aria2.root, f"{SHOW}/Slow.Horses.S02E02.mkv")
+    aria2.queue[0]["files"][1]["completedLength"] = "300"
+    listed(client)
+    [title] = catalog(client)
+    # The size is that of the whole file.
+    assert [(file["episode"], file["size"], file["download"]) for file in title["files"]] == [
+        (1, 1000, 0),
+        (2, 1000, 0.3),
+    ]
+    assert title["added"] > 0
+
+
+async def test_a_season_that_waits_for_its_turn_gets_its_name_and_cover(aria2, httpx_mock, monkeypatch):
+    monkeypatch.setattr(config, "TMDB_TOKEN", "test-token")
+    show = {"id": 95480, "name": "Slow Horses!", "poster_path": "/cover.jpg"}
+    episodes = [{"episode_number": number, "name": f"Episode {number}"} for number in (1, 2)]
+    for url, answer in {
+        r"https://api.themoviedb.org/3/search/tv\?.*": {"json": {"results": [show]}},
+        r"https://api.themoviedb.org/3/tv/95480\?.*": {"json": {}},
+        r"https://api.themoviedb.org/3/tv/95480/season/2\?.*": {"json": {"episodes": episodes}},
+        r"https://image.tmdb.org/t/p/w500/cover.jpg": {"content": b"cover"},
+    }.items():
+        httpx_mock.add_response(url=re.compile(url), **answer)
+    background = asyncio.create_task(library.keep_up())
+    try:
+        async with asyncio.timeout(5):
+            assert (await library.catalog("test phone"))["titles"] == []
+            named(aria2)
+            await downloads.refresh()
+            # Nobody reads the catalog meanwhile.
+            while library.artwork(SHOW, "poster") is None:
+                await asyncio.sleep(0.01)
+    finally:
+        background.cancel()
+    [title] = (await library.catalog("test phone"))["titles"]
+    assert (title["title"], title["tmdbId"]) == ("Slow Horses!", 95480)
+    assert [file["episodeTitle"] for file in title["files"]] == ["Episode 1", "Episode 2"]
+    assert on_disk(aria2.root) == ["0123.torrent"]
 
 
 def test_only_what_is_still_to_come_is_listed(client, aria2):
@@ -143,7 +240,12 @@ def test_a_failed_download_says_why(client, aria2):
     # The hundred that ended last are asked for, not the first.
     for number in range(150):
         aria2.add(f"old {number}", "complete", {f"Old.{number}.mkv": (10, 10)}, errorCode="0", errorMessage="")
-    texts = {"1": "No URI available.", "3": "Resource not found", "9": "No space left on device", "13": "File exists, but"}
+    texts = {
+        "1": "No URI available.",
+        "3": "Resource not found",
+        "9": "No space left on device",
+        "13": "File exists, but",
+    }
     for code, text in texts.items():
         aria2.add(code, "error", {f"Failed.{code}.mkv": (0, 1000)}, errorCode=code, errorMessage=text)
     assert [(item["gid"], item["status"], item["error"]) for item in listed(client)] == [
@@ -152,6 +254,21 @@ def test_a_failed_download_says_why(client, aria2):
         ("3", "failed", "There is nothing behind that link"),
         ("1", "failed", "No URI available."),
     ]
+
+
+def test_a_title_goes_when_its_download_fails_before_anything_came(client, aria2):
+    download = named(aria2)
+    listed(client)
+    assert [title["id"] for title in catalog(client)] == [SHOW]
+    aria2.queue.remove(download)
+    aria2.ended.append(download | {"status": "error", "errorCode": "9", "errorMessage": "No space left on device"})
+    [item] = listed(client)
+    assert (item["status"], item["titleId"], len(item["files"])) == ("failed", SHOW, 2)
+    assert catalog(client) == []
+    # Of one that had begun there is what has arrived.
+    put(aria2.root, f"{SHOW}/Slow.Horses.S02E01.mkv")
+    listed(client)
+    assert [file["episode"] for file in catalog(client)[0]["files"]] == [1]
 
 
 def test_without_aria2_nothing_is_taken_for_finished(client, root):
@@ -175,6 +292,92 @@ def test_removing_an_unfinished_download_leaves_nothing(client, aria2, status):
     assert client.delete("/api/downloads/season").json() == {"ok": True}
     assert on_disk(aria2.root) == others
     assert listed(client) == aria2.queue == aria2.ended == []
+
+
+@pytest.mark.parametrize("status", ["waiting", "paused", "active"])
+@pytest.mark.parametrize("path", ["/api/downloads/season", "/api/catalog/title"])
+def test_a_season_goes_before_anything_of_it_came(client, aria2, path, status):
+    named(aria2, status)
+    listed(client)
+    [title] = client.post("/api/bookmark", json={"id": SHOW}).json()["titles"]
+    assert (title["people"][0]["state"], title["people"][0]["next"]) == ("want", None)
+    revision = events.revision
+    assert client.request("DELETE", path, json={"id": SHOW}).status_code == 200
+    # Before aria2 is asked again.
+    assert catalog(client) == [] and downloads.listed == [] and events.revision > revision
+    assert listed(client) == aria2.queue == aria2.ended == on_disk(aria2.root) == []
+    # Nobody is waiting for it any more, should it come back.
+    named(aria2)
+    listed(client)
+    assert catalog(client)[0]["people"][0]["state"] is None
+
+
+def test_a_file_that_is_only_named_goes_when_it_is_the_whole_title(client, aria2):
+    aria2.add("film", "waiting", {FILM: (0, 1000)})
+    named(aria2)
+    listed(client)
+
+    def delete(path) -> int:
+        return client.request("DELETE", "/api/catalog/file", json={"path": f"{aria2.root}/{path}"}).status_code
+
+    assert delete(f"{SHOW}/Slow.Horses.S02E01.mkv") == 409
+    assert delete(f"{SHOW}/Slow.Horses.S02E09.mkv") == delete("Missing.mkv") == 404
+    assert [download["gid"] for download in aria2.queue] == ["film", "season"]
+    assert delete(FILM) == 200
+    assert [title["id"] for title in catalog(client)] == [SHOW]
+    assert [download["gid"] for download in aria2.queue] == ["season"]
+
+
+def test_going_on_from_an_episode_that_is_only_named(client, aria2):
+    named(aria2)
+    listed(client)
+    second = f"{aria2.root}/{SHOW}/Slow.Horses.S02E02.mkv"
+    [title] = client.post("/api/catalog/place", json={"path": second}).json()["titles"]
+    assert [bool(file["progress"]) for file in title["files"]] == [True, False]
+    response = client.post("/api/play", json={"path": second})
+    assert (response.status_code, response.json()) == (409, {"detail": "Still downloading"})
+
+
+def test_a_waiting_torrent_leaves_what_was_here_before_it(client, aria2):
+    first = aria2.root / SHOW / "Slow.Horses.S02E01.mkv"
+    first.parent.mkdir()
+    first.write_bytes(b"whole")
+    named(aria2)
+    listed(client)
+    assert [(file["size"], file["download"]) for file in catalog(client)[0]["files"]] == [(5, None), (1000, 0)]
+    assert client.delete("/api/downloads/season").status_code == 200
+    assert [file["path"] for file in catalog(client)[0]["files"]] == [str(first)]
+    assert on_disk(aria2.root) == [SHOW, f"{SHOW}/{first.name}"]
+
+
+@pytest.mark.parametrize("status", ["waiting", "error"])
+def test_an_episode_goes_with_the_torrent_that_would_bring_it_back(client, aria2, status):
+    files = [f"{SHOW}/{name}" for name in ("Slow.Horses.S02E01.mkv", "Slow.Horses.S02E02.mkv", "info.nfo")]
+    (aria2.root / SHOW).mkdir()
+    for name in files:
+        (aria2.root / name).write_bytes(b"whole")
+    named(aria2, status)
+    listed(client)
+    response = client.request("DELETE", "/api/catalog/file", json={"path": f"{aria2.root}/{files[0]}"})
+    assert [file["episode"] for file in response.json()["titles"][0]["files"]] == [2]
+    assert on_disk(aria2.root) == [SHOW, *files[1:]]
+    assert aria2.queue == aria2.ended == []
+
+
+async def test_a_look_at_the_list_brings_nothing_back(aria2, monkeypatch):
+    monkeypatch.setattr(downloads, "_reading", asyncio.Lock())
+    named(aria2)
+    ask, waits = downloads.aria2.downloads, iter([0.05, 0])
+
+    async def slowly():
+        answer = await ask()
+        await asyncio.sleep(next(waits))
+        return answer
+
+    monkeypatch.setattr(downloads.aria2, "downloads", slowly)
+    # The phone's request comes while the list is on its way.
+    await asyncio.gather(downloads.refresh(), downloads.remove("season"))
+    assert downloads.listed == [] and library.arriving == library.sizes == {}
 
 
 def test_removing_a_finished_download_keeps_its_film(client, aria2):
@@ -282,6 +485,7 @@ def test_a_magnet_link_is_listed_from_the_moment_it_is_asked_for(client, aria2):
         "progress": 0,
         "speed": 0,
         "left": None,
+        "files": [],
         "is_torrent": True,
         "error": None,
     }
@@ -310,6 +514,18 @@ def test_a_magnet_link_gives_way_to_what_it_stands_for(client, aria2):
     add(client, MAGNET)
     found_out(aria2, "link0")
     assert [(item["gid"], item["titleId"]) for item in listed(client)] == [("season", SHOW)]
+
+
+def test_a_magnet_link_is_a_title_once_its_files_are_known(client, aria2):
+    add(client, MAGNET)
+    assert listed(client)[0]["files"] == catalog(client) == []
+    lookup = aria2.queue.pop()
+    aria2.ended.append(lookup | {"status": "complete", "followedBy": ["season"]})
+    named(aria2)
+    [item] = listed(client)
+    [title] = catalog(client)
+    assert item["titleId"] == title["id"] == SHOW
+    assert [file["path"] for file in item["files"]] == [file["path"] for file in title["files"]]
 
 
 def test_a_magnet_link_that_was_just_found_out_takes_its_download_along(client, aria2):
@@ -345,7 +561,9 @@ def test_deleting_a_title_on_its_way_ends_its_download(client, aria2):
 
 
 def test_a_subtitle_on_its_way_stays_and_one_beside_it_goes(client, aria2):
-    aria2.torrent("season", "active", SHOW, HASH, {"Slow.Horses.S02E01.mkv": (5, 1000), "Slow.Horses.S02E01.en.srt": (5, 10)})
+    aria2.torrent(
+        "season", "active", SHOW, HASH, {"Slow.Horses.S02E01.mkv": (5, 1000), "Slow.Horses.S02E01.en.srt": (5, 10)}
+    )
     put(aria2.root, f"{SHOW}/Slow.Horses.S02E01.mkv", f"{SHOW}/Slow.Horses.S02E01.en.srt")
     (aria2.root / SHOW / "Slow.Horses.S02E01.zh.srt").touch()
     listed(client)

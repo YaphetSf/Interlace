@@ -1,15 +1,18 @@
-"""Two people, each with a bookmark of their own in everything, watching apart and together."""
+"""Two people, each with a bookmark and a subtitle of their own in everything, watching apart and together."""
 
+import time
 from types import SimpleNamespace
 
 import pytest
 from fastapi.testclient import TestClient
 
 import bookmarks
+import chinese
 import config
+import subtitles
 from app import app
 
-from .conftest import INTERLACE, PHONE, write_registry
+from .conftest import INTERLACE, PHONE, probed, sound, subtitled, track, write_registry
 
 FILM, SHOW = "Film.2020.mkv", "Show.S01"
 BOTH = ["ding", "sienna"]
@@ -172,3 +175,96 @@ def test_only_people_here_watch(home):
 @pytest.mark.parametrize("path", ["Film.2020.mkv", "/etc/passwd", ""])
 def test_play_takes_only_a_library_video(home, path):
     assert home.ding.post("/api/play", json={"path": path}).status_code in (403, 404)
+
+
+# ---------- subtitles ----------
+
+
+ENGLISH = {"kind": "sidecar", "label": "en", "name": "Film.2020.en.srt"}
+OFF = {"kind": "off"}
+
+
+@pytest.fixture
+def clock(monkeypatch):
+    """When people choose, as seconds from now."""
+    clock = SimpleNamespace(offset=0)
+    clock.time = lambda: time.time() + clock.offset
+    monkeypatch.setattr(bookmarks, "time", clock)
+    return clock
+
+
+def choose(who, path, choice):
+    body = {"path": str(path), "subtitle": choice}
+    assert who.post("/api/subtitle-choice", json=body).json() == body
+
+
+def choice(who, path):
+    answer = who.get("/api/subtitle-choice", params={"path": str(path)}).json()
+    assert answer["path"] == str(path)
+    return answer["subtitle"]
+
+
+def test_the_chinese_subtitle_is_for_whoever_has_not_chosen(home, clock):
+    film = home.root / FILM
+    probed(film)
+    assert choice(home.ding, film) is None
+    # There was no Chinese one to choose then.
+    clock.offset = -100
+    choose(home.ding, film, ENGLISH)
+    assert choice(home.ding, film) == ENGLISH and choice(home.tianyi, film) is None
+    made = {"kind": "sidecar", "label": "zh", "name": subtitled(film).name}
+    assert choice(home.ding, film) == made == choice(home.tianyi, film)
+    clock.offset = 100
+    choose(home.ding, film, OFF)
+    assert choice(home.ding, film) == OFF and choice(home.tianyi, film) == made
+    # Together they see what one of them chose, or the first of both.
+    assert subtitles.choice(["sienna", "ding"], film) == OFF
+    choose(home.tianyi, film, ENGLISH)
+    assert subtitles.choice(["sienna", "ding"], film) == ENGLISH
+    # Without the Chinese one every choice counts again.
+    chinese.forget([str(film)])
+    film.with_name(made["name"]).unlink()
+    clock.offset = -100
+    choose(home.ding, film, ENGLISH)
+    assert choice(home.ding, film) == ENGLISH
+
+
+def test_a_choice_made_in_another_episode_counts_when_that_had_its_chinese_subtitle(home, clock):
+    first, second = (home.root / SHOW / f"Show.S01E0{number}.mkv" for number in (1, 2))
+    for video in (first, second):
+        probed(video)
+    clock.offset = -100
+    choose(home.ding, first, OFF)
+    assert choice(home.ding, second) == OFF
+    subtitled(second)
+    made = {"kind": "sidecar", "label": "zh", "name": "Show.S01E02.zh.srt"}
+    assert choice(home.ding, second) == made and choice(home.ding, first) == OFF
+    subtitled(first)
+    assert choice(home.ding, second) == made
+    clock.offset = 100
+    choose(home.ding, first, OFF)
+    assert choice(home.ding, second) == OFF
+    # Its own goes before that of the other.
+    choose(home.ding, second, made)
+    assert choice(home.ding, second) == made and choice(home.ding, first) == OFF
+
+
+def test_a_chinese_subtitle_the_film_came_with_was_always_there(home, clock):
+    film = home.root / FILM
+    clock.offset = -100
+    choose(home.ding, film, OFF)
+    probed(film, track(2, "eng"), track(3, "chi"))
+    assert choice(home.ding, film) == OFF
+    own = {"kind": "stream", "index": 3, "language": "chi"}
+    assert choice(home.tianyi, film) == own
+    # So one that is made of it, with both languages, changes nothing for whoever wants none.
+    ours = subtitled(film, "embedded", None)
+    assert choice(home.tianyi, film) == {"kind": "sidecar", "label": "zh", "name": ours.name}
+    assert choice(home.ding, film) == OFF
+    # Without it there is the film's own again.
+    ours.unlink()
+    chinese.refuse(ours)
+    assert choice(home.tianyi, film) == own
+    # A film in Chinese is left as it is.
+    probed(film, track(3, "chi"), sounds=[sound("chi")])
+    assert choice(home.tianyi, film) is None

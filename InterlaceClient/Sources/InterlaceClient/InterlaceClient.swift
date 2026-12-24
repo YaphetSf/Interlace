@@ -212,8 +212,9 @@ public struct InterlaceClient: Sendable {
         )))
     }
 
-    /// The player, the downloads and the catalog's revision: each at once, and again whenever it changes. Ends by
-    /// throwing when the connection drops; the caller decides when to follow again. Needs an `EventTransport`.
+    /// The player, the downloads, the subtitles on their way and the catalog's revision: each at once, and again
+    /// whenever it changes. Ends by throwing when the connection drops; the caller decides when to follow again. Needs
+    /// an `EventTransport`.
     public func events() -> AsyncThrowingStream<InterlaceChange, any Error> {
         AsyncThrowingStream { continuation in
             let task = Task {

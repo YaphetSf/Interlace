@@ -125,6 +125,7 @@ def parse_details(kind: str, data: dict) -> dict:
     cast = sorted(credits.get("cast", []), key=lambda person: person.get("order", 0))[:12]
     return {
         "logo_path": logo,
+        "language": data.get("original_language"),
         "runtime": runtime,
         "certification": certification,
         "genres": [genre["name"] for genre in data.get("genres", [])],

@@ -15,6 +15,7 @@ from pathlib import Path
 from typing import Literal
 
 import auth
+import chinese
 import config
 from store import database
 
@@ -85,7 +86,12 @@ def _reached(row: sqlite3.Row | None) -> float:
 
 
 def save_progress(
-    people: Sequence[str], path: Path, position: float, duration: float, sitting: str | None = None, screen: Screen = "device"
+    people: Sequence[str],
+    path: Path,
+    position: float,
+    duration: float,
+    sitting: str | None = None,
+    screen: Screen = "device",
 ) -> None:
     """Moves the bookmarks of everyone watching to where the file is, which makes its title theirs.
 
@@ -234,9 +240,7 @@ def standing(person: str, title: dict, records: Records) -> dict:
         last = max(played, key=lambda path: (marks[path]["updated"], marks[path]["order"]))
         # The file played last, then those after it, then any passed over before it.
         index = order.index(last)
-        unfinished = [
-            path for path in order[index:] + order[:index] if not (path in marks and marks[path]["finished"])
-        ]
+        unfinished = [path for path in order[index:] + order[:index] if not (path in marks and marks[path]["finished"])]
         state, since = "watching" if unfinished else "watched", marks[last]["updated"]
         order = unfinished or order
     # What comes next can still be on its way.
@@ -244,15 +248,23 @@ def standing(person: str, title: dict, records: Records) -> dict:
     return {"person": person, "state": state, "since": since, "next": order[0] if whole else None}
 
 
-def subtitle_choice(person: str, path: Path) -> dict:
-    """The person's choice for the file, else their latest for another file of its title."""
+def subtitle_choice(people: Sequence[str], path: Path, files: Sequence[dict]) -> dict | None:
+    """What these people see a file with: the choice of the first of them who has one, for the file or else their latest
+    for another of its title, and without any the file's Chinese subtitle. `files` are the title's.
+
+    What somebody chose while there was no Chinese one to choose is no choice against it."""
+    usual = next((chinese.choice(file) for file in files if file["path"] == str(path)), None)
+    since = chinese.since(files)
     with database() as db:
-        row = db.execute(
-            "SELECT choice FROM subtitle_choices WHERE person = ? AND title_id = ? "
-            "ORDER BY path = ? DESC, updated DESC, rowid DESC LIMIT 1",
-            (person, title_id(path), str(path)),
-        ).fetchone()
-    return {"path": str(path), "subtitle": json.loads(row["choice"]) if row else None}
+        for person in people:
+            for row in db.execute(
+                "SELECT path, choice, updated FROM subtitle_choices WHERE person = ? AND title_id = ? "
+                "ORDER BY path = ? DESC, updated DESC, rowid DESC",
+                (person, title_id(path), str(path)),
+            ):
+                if usual is None or row["updated"] >= since.get(row["path"], math.inf):
+                    return json.loads(row["choice"])
+    return usual
 
 
 def save_subtitle_choice(person: str, path: Path, choice: dict) -> dict:

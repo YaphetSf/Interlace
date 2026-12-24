@@ -41,6 +41,7 @@ private extension InterlaceChange {
             switch name {
             case "player": self = .player(try decoder.decode(PlayerState.self, from: json))
             case "downloads": self = .downloads(try decoder.decode([DownloadItem].self, from: json))
+            case "subtitles": self = .subtitles(try decoder.decode([SubtitleJob].self, from: json))
             case "catalog": self = .catalog(revision: try decoder.decode(CatalogRevision.self, from: json).revision)
             default: return nil
             }

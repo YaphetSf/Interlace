@@ -1,8 +1,10 @@
 import asyncio
+import json
 import os
 import re
 import sqlite3
 import subprocess
+import threading
 import time
 from pathlib import Path
 from types import SimpleNamespace
@@ -202,6 +204,7 @@ def test_catalog_without_token(client, catalog_dir, httpx_mock):
                 "still",
                 "strip",
                 "media",
+                "chinese",
                 "subtitles",
                 "progress",
             }
@@ -680,6 +683,83 @@ def test_a_file_shows_how_much_of_it_has_arrived(client, watch_dir, monkeypatch)
     assert [file["download"] for file in busy_title()["files"]] == [None, 0]
 
 
+def coming(monkeypatch, *paths):
+    """aria2 is still to bring these files of 1000 bytes. Nothing of them is on the disk."""
+    monkeypatch.setattr("library.arriving", {str(path): 0.0 for path in paths})
+    monkeypatch.setattr("library.sizes", {str(path): 1000 for path in paths})
+
+
+def test_a_title_that_is_only_named_is_one_like_the_others(client, watch_dir, monkeypatch):
+    episodes = [str(watch_dir.root / "New.S01" / f"New.S01E0{number}.mkv") for number in (1, 2)]
+    coming(monkeypatch, *episodes)
+    catalog = client.post("/api/bookmark", json={"id": "New.S01"}).json()
+    # What is arriving goes first, by its name.
+    assert ids(catalog["titles"]) == ["Busy.S01", "New.S01", "Unseen.2021.mkv", "Movie.2020.mkv", "Show.S01"]
+    assert mine(catalog, "New.S01") == {"person": "test phone", "state": "want", "since": 1000, "next": None}
+    catalog = client.post("/api/catalog/watched", json={"id": "New.S01"}).json()
+    assert [file["progress"]["test phone"]["finished"] for file in titled(catalog, "New.S01")["files"]] == [True, True]
+    assert mine(catalog, "New.S01")["state"] == "watched"
+    catalog = client.request("DELETE", "/api/catalog/watched", json={"id": "New.S01"}).json()
+    assert mine(catalog, "New.S01")["state"] == "want"
+    catalog = client.request("DELETE", "/api/bookmark", json={"id": "New.S01"}).json()
+    assert mine(catalog, "New.S01")["state"] is None
+
+
+def test_the_size_of_a_file_on_its_way_is_what_aria2_says_or_else_the_disk(client, show_dir, monkeypatch):
+    show = show_dir("Show.S01", "Show.S01E01.mkv", "Show.S01E02.mkv")
+    names = [show / f"Show.S01E0{number}.mkv" for number in (1, 2, 3)]
+    monkeypatch.setattr("library.arriving", {str(path): 0.1 for path in names})
+    monkeypatch.setattr("library.sizes", {str(names[0]): 1000})
+    assert [file["size"] for file in only_title(client)["files"]] == [1000, len(b"episode"), 0]
+
+
+def test_a_subtitle_is_not_taken_for_that_of_another_video_while_its_own_is_to_come(client, show_dir, monkeypatch):
+    show = show_dir("Show", "Show.S1E1.mkv")
+    for path in ("Show.S1E10.en.srt", "Subs/2_English.srt"):
+        (show / path).parent.mkdir(exist_ok=True)
+        (show / path).touch()
+
+    def labels():
+        return [[subtitle["label"] for subtitle in file["subtitles"]] for file in only_title(client)["files"]]
+
+    coming(monkeypatch, show / "Show.S1E10.mkv")
+    assert labels() == [[], ["en"]]
+    coming(monkeypatch)
+    assert labels() == [["0.en", "English"]]
+
+
+def test_where_a_files_chinese_is_from_is_asked_last(client, show_dir, monkeypatch):
+    show = show_dir("Show.S01", "Show.S01E01.mkv", "Show.S01E02.mkv", "Extras.mkv")
+    first, second = show / "Show.S01E01.mkv", show / "Show.S01E02.mkv"
+    (show / "Show.S01E01.zh.srt").touch()
+    monkeypatch.setattr(config, "TMDB_TOKEN", "")
+    monkeypatch.setattr("media.probe", lambda path, timeout: media_of(10.0))
+    monkeypatch.setattr("library.arriving", {str(second): 0.5, str(show / "Show.S01E03.mkv"): 0.0})
+    catch_up()
+    known, read, asked = {"what": "is known"}, [], []
+    answer = {"source": "supplied", "by": None, "path": str(show / "Show.S01E01.zh.srt"), "error": None}
+
+    def of(file, records):
+        assert records is known
+        asked.append({key: value for key, value in file.items() if key != "progress"})
+        return answer
+
+    monkeypatch.setattr("chinese.records", lambda: read.append(True) or known)
+    monkeypatch.setattr("chinese.of", of)
+    files = only_title(client)["files"]
+    assert [(file["name"], file["chinese"]) for file in files] == [
+        ("Show.S01E01.mkv", answer),
+        ("Show.S01E02.mkv", None),
+        ("Show.S01E03.mkv", None),
+        ("Extras.mkv", None),
+    ]
+    # Once for all of them, and with all there is to say about the file.
+    assert len(read) == 1 and len(asked) == 1
+    assert asked[0] | {"chinese": answer, "progress": {}} == files[0]
+    assert asked[0]["path"] == str(first) and asked[0]["media"] == media_of(10.0) and asked[0]["subtitles"]
+    assert library.scan_title("Show.S01")["files"] == files and len(read) == 2
+
+
 def test_a_new_subtitle_leaves_a_title_where_it_stands(client, watch_dir):
     before = [(title["id"], title["added"]) for title in client.get("/api/catalog").json()["titles"]]
     (watch_dir.show / "Show.S01E01.en.srt").write_bytes(b"subtitle")
@@ -892,6 +972,29 @@ def test_a_subtitle_goes_and_nobody_has_chosen_it(client, show_dir):
     for path, status in ((second, 404), (show / "missing.srt", 404), (show / "folder.srt", 404), ("/etc/passwd", 403)):
         assert delete_subtitle(path).status_code == status
     assert second.is_file()
+
+
+def test_a_subtitle_that_goes_is_refused_before_the_catalog_is_read_again(client, show_dir, monkeypatch):
+    subtitle = show_dir("Film.2020", "Film.2020.mkv") / "Film.2020.zh.srt"
+    subtitle.touch()
+    refused = []
+    monkeypatch.setattr("chinese.refuse", refused.append)
+    monkeypatch.setattr("chinese.of", lambda file, records: {"source": None if refused else "fansub"})
+    assert only_title(client)["files"][0]["chinese"] == {"source": "fansub"}
+    response = client.request("DELETE", "/api/catalog/subtitle", json={"path": str(subtitle)})
+    assert refused == [subtitle] and not subtitle.exists()
+    assert response.json()["titles"][0]["files"][0]["chinese"] == {"source": None}
+
+
+def test_the_chinese_of_what_goes_is_forgotten(client, show_dir, monkeypatch):
+    show = show_dir("Show.S01", *(f"Show.S01E0{number}.mkv" for number in range(1, 6)))
+    episodes = [str(show / f"Show.S01E0{number}.mkv") for number in range(1, 6)]
+    forgotten = []
+    monkeypatch.setattr("chinese.forget", lambda videos: forgotten.append(sorted(videos)))
+    assert delete_file(client, episodes[0]).status_code == 200
+    library.delete_download({Path(episodes[1]), Path(episodes[2]), show / "info.nfo"})
+    assert delete(client, "Show.S01").status_code == 200
+    assert forgotten == [episodes[:1], episodes[1:3], episodes[3:]]
 
 
 def test_a_file_that_is_the_whole_title_takes_it_along(client, show_dir):
@@ -1147,7 +1250,9 @@ def test_a_season_on_the_air_is_asked_for_once_a_day(client, show_dir, httpx_moc
     known = {"overview": "Told", "runtime": 50}
     httpx_mock.add_response(url=SHOW_SEARCH, json={"results": [{"id": 42, "name": "Show"}]})
     httpx_mock.add_response(url=show_details(), json={}, is_reusable=True)
-    httpx_mock.add_response(url=re.compile(r"https://image.tmdb.org/t/p/w1280/\w+.jpg"), content=b"still", is_reusable=True)
+    httpx_mock.add_response(
+        url=re.compile(r"https://image.tmdb.org/t/p/w1280/\w+.jpg"), content=b"still", is_reusable=True
+    )
     first = episode(1, date(9), still_path="/first.jpg", **known)
     # The search, the details, the season and the first still.
     assert asked(0, [first]) == (4, 1)
@@ -1230,7 +1335,9 @@ def test_a_season_wears_its_own_cover_overview_year_and_cast(client, show_dir, h
     for title in catalog["titles"]:
         assert (title["title"], title["genres"], title["crew"][0]["name"]) == ("Show", ["Crime"], "Creator")
         assert title["poster"] is True and title["backdrop"] is True
-    posters = [client.get("/api/art", params={"id": title["id"], "kind": "poster"}).content for title in catalog["titles"]]
+    posters = [
+        client.get("/api/art", params={"id": title["id"], "kind": "poster"}).content for title in catalog["titles"]
+    ]
     assert posters == [b"image"] * 3
     fetched = [request.url.path for request in httpx_mock.get_requests() if request.url.host == "image.tmdb.org"]
     # Seasons of one show share the pictures they have in common.
@@ -1320,6 +1427,7 @@ def test_movie_details_and_new_art(client, one_movie, httpx_mock):
     httpx_mock.add_response(
         url=re.compile(r"https://api.themoviedb.org/3/movie/42\?"),
         json={
+            "original_language": "no",
             "runtime": 121,
             "genres": [{"id": 2, "name": "Drama"}, {"id": 1, "name": "Comedy"}],
             "release_dates": {
@@ -1367,6 +1475,10 @@ def test_movie_details_and_new_art(client, one_movie, httpx_mock):
         for index in range(12)
     ]
     assert title["logo"] is True
+    # Whoever makes its subtitles asks for that.
+    with database() as db:
+        [kept] = db.execute("SELECT metadata FROM matches")
+    assert json.loads(kept["metadata"])["language"] == "no"
     art = client.get("/api/art", params={"id": one_movie.name, "kind": "logo"})
     assert art.status_code == 200 and art.content == b"logo" and art.headers["content-type"] == "image/png"
     profile = client.get("/api/art", params={"id": one_movie.name, "kind": "profile", "person": 0})
@@ -1541,7 +1653,12 @@ def test_a_file_is_probed_once_and_again_when_it_is_another(client, one_movie, p
 
 @pytest.mark.parametrize(
     "failure",
-    [subprocess.CalledProcessError(1, "ffprobe"), subprocess.TimeoutExpired("ffprobe", 20), ValueError("no JSON"), None],
+    [
+        subprocess.CalledProcessError(1, "ffprobe"),
+        subprocess.TimeoutExpired("ffprobe", 20),
+        ValueError("no JSON"),
+        None,
+    ],
 )
 def test_what_ffprobe_cannot_read_is_not_asked_again(client, one_movie, probes, failure):
     def fail(path):
@@ -1614,6 +1731,75 @@ async def test_the_background_wakes_for_a_file_nobody_announced(one_movie, probe
     finally:
         background.cancel()
     assert [path.name for path in probes.paths] == ["Film.2020.mkv", "Copied.2021.mkv"]
+
+
+async def test_a_new_title_does_not_wait_for_the_others(one_movie, httpx_mock, monkeypatch):
+    others = [one_movie.with_name(f"Away{number}.2020.mkv") for number in range(4)]
+    new = one_movie.with_name("New.2021.mkv")
+    coming(monkeypatch, *others)
+    asked, answer, probing, probed = [], asyncio.Event(), threading.Event(), threading.Event()
+
+    async def slowly(request):
+        asked.append(request)
+        await answer.wait()
+        return httpx.Response(200, json={"results": []})
+
+    def probe(path, timeout):
+        probing.set()
+        probed.wait(5)
+
+    monkeypatch.setattr("media.probe", probe)
+    search = "https://api.themoviedb.org/3/search/movie"
+    found = {"id": 42, "title": "New one", "poster_path": "/new.jpg"}
+    httpx_mock.add_callback(slowly, url=re.compile(rf"{search}\?query=(Away|Film).*"), is_reusable=True)
+    httpx_mock.add_response(url=re.compile(rf"{search}\?query=New&.*"), json={"results": [found]})
+    httpx_mock.add_response(url=re.compile(r"https://api.themoviedb.org/3/movie/42\?.*"), json={})
+    httpx_mock.add_response(url="https://image.tmdb.org/t/p/w500/new.jpg", content=b"cover")
+    background = asyncio.create_task(library.keep_up())
+    try:
+        async with asyncio.timeout(5):
+            # ffprobe is at the film that is here, and TMDB takes its time with as many titles as are looked up at once.
+            while not probing.is_set() or len(asked) < 4:
+                await asyncio.sleep(0.01)
+            coming(monkeypatch, *others, new)
+            library.wake()
+            while not (title := titled(await library.catalog("test phone"), new.name))["poster"]:
+                await asyncio.sleep(0.01)
+            assert title["title"] == "New one"
+    finally:
+        answer.set()
+        probed.set()
+        background.cancel()
+        await asyncio.gather(background, return_exceptions=True)
+
+
+async def test_a_title_is_told_before_its_faces_have_come(one_movie, httpx_mock, monkeypatch):
+    told, face = [], asyncio.Event()
+    monkeypatch.setattr("events.changed", told.append)
+    monkeypatch.setattr("library._probing", asyncio.Lock())
+
+    async def slowly(request):
+        await face.wait()
+        return httpx.Response(200, content=b"face")
+
+    actor = {"id": 7, "name": "Actor", "character": "Lead", "profile_path": "/face.jpg"}
+    httpx_mock.add_response(json={"results": [{"id": 42, "title": "Matched", "poster_path": "/poster.jpg"}]})
+    httpx_mock.add_response(json={"credits": {"cast": [actor]}})
+    httpx_mock.add_response(url="https://image.tmdb.org/t/p/w500/poster.jpg", content=b"poster")
+    httpx_mock.add_callback(slowly, url="https://image.tmdb.org/t/p/w185/face.jpg")
+    first = asyncio.create_task(library.catch_up())
+    async with asyncio.timeout(5):
+        while not told:
+            await asyncio.sleep(0.01)
+        [title] = (await library.catalog("test phone"))["titles"]
+        assert (title["title"], title["poster"], title["cast"][0]["profile"]) == ("Matched", True, False)
+        # The next round comes upon the first still at the face: it fetches nothing itself, and has nothing to tell.
+        second = asyncio.create_task(library.catch_up())
+        await asyncio.sleep(0.2)
+        face.set()
+        await asyncio.gather(first, second)
+    assert told == ["catalog"] * 2
+    assert (await library.catalog("test phone"))["titles"][0]["cast"][0]["profile"] is True
 
 
 @pytest.mark.parametrize("kind", ["logo", "profile", "still"])

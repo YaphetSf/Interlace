@@ -23,6 +23,7 @@ from starlette.requests import ClientDisconnect
 
 import auth
 import bookmarks
+import chinese
 import config
 import downloads
 import events
@@ -59,6 +60,7 @@ async def lifespan(app: FastAPI):
         asyncio.create_task(catalog_library.keep_up()),
         asyncio.create_task(downloads.watch()),
         asyncio.create_task(frames.keep_up(catalog_library.scan, somebody_watches)),
+        asyncio.create_task(chinese.keep_up(catalog_library.scan, tv.added)),
     ]
     yield
     logger.info("shutting down interlace")
@@ -169,10 +171,9 @@ def library_video(path: str) -> Path:
 
 
 def whole_video(path: str) -> Path:
-    target = library_video(path)
-    if catalog_library.arrived(target) is not None:
+    if catalog_library.arrived(library_path(path)) is not None:
         raise HTTPException(409, "Still downloading")
-    return target
+    return library_video(path)
 
 
 def viewers(people: list[str], person: str) -> list[str]:
@@ -478,7 +479,7 @@ async def catalog_unwatched(body: TitleIn, person: Person):
 
 @api.post("/api/catalog/place")
 async def catalog_place(body: PathIn, person: Person):
-    return await changed(person, catalog_library.go_on, person, library_video(body.path))
+    return await changed(person, catalog_library.go_on, person, library_path(body.path))
 
 
 @api.delete("/api/catalog/title")
@@ -491,8 +492,11 @@ async def catalog_delete(body: TitleIn, person: Person):
 
 @api.delete("/api/catalog/file")
 async def catalog_delete_file(body: PathIn, person: Person):
-    video = library_video(body.path)
+    video = library_path(body.path)
     title = await run_in_threadpool(catalog_library.scan_title, bookmarks.title_id(video))
+    # It may not be on the disk yet.
+    if all(file["path"] != str(video) for file in title["files"]):
+        raise HTTPException(404, "Video not found")
     if len(title["files"]) > 1 and catalog_library.under_way(video):
         # aria2 would only write it anew.
         raise HTTPException(409, "Still downloading")
@@ -620,7 +624,8 @@ async def save_progress(body: ProgressIn, person: Person):
 
 @api.get("/api/subtitle-choice")
 def get_subtitle_choice(path: str, person: Person):
-    return bookmarks.subtitle_choice(person, library_video(path))
+    video = library_video(path)
+    return {"path": str(video), "subtitle": subtitles.choice([person], video)}
 
 
 @api.post("/api/subtitle-choice")
@@ -665,7 +670,8 @@ async def stream_relay_head(token: str):
 
 @api.get("/api/events", response_class=EventSourceResponse)
 async def follow(request: Request) -> AsyncIterator[ServerSentEvent]:
-    """The player, the downloads and the catalog's revision: each at once, and again whenever it changes."""
+    """The player, the downloads, the Chinese subtitles on their way and the catalog's revision: each at once, and again
+    whenever it changes."""
     async for name in events.listen():
         try:
             require_device(request)
@@ -675,6 +681,8 @@ async def follow(request: Request) -> AsyncIterator[ServerSentEvent]:
                 return
         if name == "player":
             data = tv.state()
+        elif name == "subtitles":
+            data = chinese.under_way
         elif name == "catalog":
             data = {"revision": events.revision}
         else:

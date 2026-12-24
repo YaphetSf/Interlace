@@ -24,8 +24,8 @@ Every HTTP request carries `Authorization: Bearer <device key>` from the key clo
 A test gives the client a `Transport` of its own. Transports return non-2xx statuses unchanged; the client maps them to
 typed errors.
 
-`events()` follows the server over one connection: the player, the downloads and the catalog's revision come at
-once and again whenever they change. It ends by throwing when the connection drops, and the app follows again after a
+`events()` follows the server over one connection: the player, the downloads, the Chinese subtitles on their way and the
+catalog's revision come at once and again whenever they change. It ends by throwing when the connection drops, and the app follows again after a
 moment. It needs an `EventTransport`, which `HTTPTransport` is.
 The server says nothing while a film just plays on: `PlayerState.position(at:)` runs its clock from the last word.
 `play(path:people:position:)` and `stream(url:quality:)` return once it is on, and throw when the TV cannot play it.
@@ -34,8 +34,8 @@ The server says nothing while a film just plays on: `PlayerState.position(at:)` 
 Every call that changes the catalog returns the new one, so an app shows it without reading again; the higher
 `revision` is the newer one. A file with a `download` is still arriving and cannot be played yet, and
 `CatalogTitle.next(for:)` is nil while that is the one to go on with.
-`downloads()` lists what is on its way under the name its title will have, from the moment it is asked for; the
-download a magnet link leads to has a `gid` of its own. `removeDownload(gid:)` also deletes what has arrived of it.
+`downloads()` lists what is on its way under the name its title has, from the moment it is asked for, with how much of
+each video is here; the download a magnet link leads to has a `gid` of its own. `removeDownload(gid:)` also deletes what has arrived of it.
 `HTTPTransport.fileRequest(path:)` builds an authenticated request for file streaming. `frame(path:at:)` gives the
 picture at one moment of a video and `strip(path:)` one picture of 60 moments, ten across and six down, both as JPEG.
 

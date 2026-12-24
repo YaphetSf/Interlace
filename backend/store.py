@@ -1,7 +1,8 @@
-"""The database under DATA_DIR: what TMDB and ffprobe said about the titles, and each person's own records.
+"""The database under DATA_DIR: what TMDB and ffprobe said about the titles, how each came to its Chinese subtitle, and
+each person's own records.
 
-Titles, matches and media belong to the house; the rest is kept by person, whose id is the name of their
-device key.
+Titles, matches, media and Chinese subtitles belong to the house; the rest is kept by person, whose id is the name of
+their device key.
 """
 
 import sqlite3
@@ -35,6 +36,20 @@ _SCHEMA = (
     )""",
     """CREATE TABLE IF NOT EXISTS media (
         path TEXT PRIMARY KEY, size INTEGER NOT NULL, mtime_ns INTEGER NOT NULL, metadata TEXT
+    )""",
+    # What came of looking for a video's Chinese subtitle: the one made here, with where it is from, who made it, since
+    # when it is there and its file's `mtime_ns` as it was written; which of the film's own was looked into, a track by
+    # its index or a file by its path and time; why there is none; and when it was tried last and how often in vain.
+    # `refused` are the sources whose subtitle was deleted.
+    """CREATE TABLE IF NOT EXISTS chinese (
+        path TEXT PRIMARY KEY, size INTEGER NOT NULL, mtime_ns INTEGER NOT NULL, source TEXT, maker TEXT, subtitle TEXT,
+        written INTEGER, made INTEGER, own TEXT, error TEXT, tried REAL, tries INTEGER NOT NULL DEFAULT 0,
+        refused TEXT NOT NULL DEFAULT ''
+    )""",
+    # Whether a subtitle file is in Chinese, and whether another language is in it as well.
+    """CREATE TABLE IF NOT EXISTS subtitle_files (
+        path TEXT PRIMARY KEY, size INTEGER NOT NULL, mtime_ns INTEGER NOT NULL, chinese INTEGER NOT NULL,
+        bilingual INTEGER NOT NULL
     )""",
     # `sitting` is the one that moved the bookmark last, none when it was not by watching.
     """CREATE TABLE IF NOT EXISTS progress (

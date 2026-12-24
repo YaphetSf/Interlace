@@ -71,11 +71,13 @@ async def keep_up(scan: Callable[[], list[dict]], busy: Callable[[], bool]) -> N
             continue
         try:
             revision = events.revision
-            files = [file for title in await run_in_threadpool(scan) for file in title["files"]]
+            titles = await run_in_threadpool(scan)
+            # What is still arriving may not be on the disk yet.
+            files = [file for title in titles for file in title["files"] if file.get("download") is None]
             strips = {strip(Path(file["path"])): file for file in files}
             _drop_others(set(strips))
             for path, file in strips.items():
-                if path in tried or path.exists() or file["media"] is None or file.get("download") is not None:
+                if path in tried or path.exists() or file["media"] is None:
                     continue
                 picture = await _make(Path(file["path"]), file["media"], busy)
                 if picture is None:

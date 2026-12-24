@@ -1,6 +1,7 @@
 """Library titles and their cached metadata, with everyone's bookmarks in them.
 
-A catalog is read from the disk and the database alone. What those lack, `keep_up` gets in the background.
+A catalog is read from the disk, from the names of the files aria2 is still to bring, and from the database. What
+those lack, `keep_up` gets in the background.
 """
 
 import asyncio
@@ -12,17 +13,19 @@ import shutil
 import sqlite3
 import subprocess
 import time
-from collections.abc import Iterable
+from collections.abc import Iterable, Mapping, Sequence
 from contextlib import suppress
 from dataclasses import dataclass, replace
 from pathlib import Path
 from typing import get_args
+from weakref import WeakValueDictionary
 
 import httpx
 from starlette.concurrency import run_in_threadpool
 
 import auth
 import bookmarks
+import chinese
 import config
 import events
 import frames
@@ -31,12 +34,17 @@ import tmdb
 from store import database
 
 logger = logging.getLogger("interlace.library")
-# How much has arrived of each file aria2 is writing, by path; downloads.py keeps it.
+# How much has arrived of each file aria2 is writing or is still to write, and how large it will be where aria2 knows,
+# both by path. Not all of them are on the disk yet. downloads.py keeps them.
 arriving: dict[str, float] = {}
-# Fetching and manual matching of one title never interleave.
-_title_locks: dict[str, asyncio.Lock] = {}
+sizes: dict[str, int] = {}
+# Fetching and manual matching of one title never interleave, and no picture is fetched twice at a time.
+_title_locks: WeakValueDictionary[str, asyncio.Lock] = WeakValueDictionary()
+_picture_locks: WeakValueDictionary[tuple[str, str], asyncio.Lock] = WeakValueDictionary()
 _awake: asyncio.Event | None = None
-# The files on disk when the background last went over the titles.
+# Whoever goes over the titles meanwhile waits, so that no file is read twice at a time.
+_probing = asyncio.Lock()
+# The files there were when the background last went over the titles.
 _seen: set[tuple[str, int | None]] = set()
 
 VIDEO_EXT = {
@@ -168,11 +176,27 @@ def is_title(name: str) -> bool:
     return Path(name).name == name and "\0" not in name and _is_video(Path(name)) and parse_name(name) is not None
 
 
-def _videos(entry: Path, root: Path) -> list[Path]:
+def _coming(root: Path) -> dict[str, list[Path]]:
+    """The videos aria2 is still to bring, by their title."""
+    videos: dict[str, list[Path]] = {}
+    for name, share in arriving.items():
+        path = Path(name)
+        if share < 1 and _is_video(path) and _visible_file(path, root):
+            videos.setdefault(bookmarks.title_id(path), []).append(path)
+    return videos
+
+
+def _videos(entry: Path, coming: list[Path]) -> list[Path]:
+    """The videos of an entry: those on the disk, and of those that are coming the others."""
+    root = entry.parent
     if entry.name.startswith(".") or root not in entry.resolve().parents or parse_name(entry.name) is None:
         return []
     paths = entry.rglob("*") if entry.is_dir() else [entry]
-    return [path for path in paths if _is_video(path) and _visible_file(path, root) and path.is_file()]
+    videos = [path for path in paths if _is_video(path) and _visible_file(path, root) and path.is_file()]
+    if coming:
+        here = {path.resolve() for path in videos}
+        videos += [path for path in coming if path not in here]
+    return videos
 
 
 def _entry(title_id: str) -> tuple[Path, list[Path]] | None:
@@ -180,7 +204,7 @@ def _entry(title_id: str) -> tuple[Path, list[Path]] | None:
     if not title_id or "\0" in title_id or Path(title_id).name != title_id:
         return None
     entry = config.DOWNLOAD_DIR.resolve() / title_id
-    videos = _videos(entry, entry.parent)
+    videos = _videos(entry, _coming(entry.parent).get(title_id, []))
     return (entry, videos) if videos else None
 
 
@@ -189,27 +213,38 @@ def _control_file(path: Path) -> Path:
     return path.with_name(path.name + ".aria2")
 
 
-def under_way(path: Path) -> bool:
+def _top(path: Path) -> Path:
+    """The entry of the title a file is in."""
+    return config.DOWNLOAD_DIR.resolve() / bookmarks.title_id(path)
+
+
+def begun(path: Path) -> bool:
     """Whether aria2 has a download of this file, or of the title it is in, that has begun and not ended."""
-    top = config.DOWNLOAD_DIR.resolve() / bookmarks.title_id(path)
-    return _control_file(path).exists() or _control_file(top).exists()
+    return _control_file(path).exists() or _control_file(_top(path)).exists()
+
+
+def under_way(path: Path) -> bool:
+    """Whether aria2 has a download of the title this file is in, be it one that waits for its turn."""
+    top = str(_top(path))
+    return begun(path) or any(name == top or name.startswith(f"{top}/") for name in arriving)
 
 
 def arrived(path: Path) -> float | None:
     """How much of a file has arrived; None once it is whole. What aria2 does not name, because it is away or was told
     to forget it, has only its control file to tell."""
-    fraction = arriving.get(str(path))
-    if fraction is None:
-        fraction = 0.0 if under_way(path) else 1.0
-    return fraction if fraction < 1 else None
+    share = arriving.get(str(path))
+    if share is None:
+        share = 0.0 if begun(path) else 1.0
+    return share if share < 1 else None
 
 
-def sidecars(video: Path) -> list[dict]:
+def sidecars(video: Path, videos: Iterable[Path]) -> list[dict]:
     """A video's subtitle files: those named after it, beside it or in a Subs folder there, and all that lie in a
-    folder of its name in there, or in Subs itself when no other video is beside it."""
+    folder of its name in there, or in Subs itself when no other video is beside it. `videos` are its title's, of which
+    some may not be on the disk yet."""
     root = config.DOWNLOAD_DIR.resolve()
-    named = beside = sorted(video.parent.iterdir())
-    stems = [path.stem for path in beside if _is_video(path)]
+    named = beside = sorted(video.parent.iterdir()) if video.parent.is_dir() else []
+    stems = [path.stem for path in {*beside, *videos} if path.parent == video.parent and _is_video(path)]
     others: list[Path] = []
     for folder in beside:
         if folder.name.lower() in ("subs", "subtitles") and folder.is_dir():
@@ -245,32 +280,42 @@ def sidecars(video: Path) -> list[dict]:
     return [{"path": str(path.resolve()), "name": path.name, "label": label} for path, label in labels.items()]
 
 
-def _file(path: Path, media_cache: dict) -> dict:
-    parsed = parse_name(path.name)
-    subtitles = sidecars(path)
-    name = path.name
+def _numbers(name: str) -> dict:
+    """Which episode a video's name says it is."""
+    parsed = parse_name(name)
+    if parsed is None or parsed.episode is None:
+        return {"season": None, "episode": None, "lastEpisode": None}
+    return {"season": parsed.season, "episode": parsed.episode, "lastEpisode": parsed.last_episode}
+
+
+def _file(path: Path, videos: list[Path], media_cache: dict) -> dict:
+    name, subtitles = path.name, sidecars(path, videos)
     path = path.resolve()
-    stat = path.stat()
-    fraction = arrived(path)
-    probed = media_cache.get(str(path))
+    share = arrived(path)
+    size = 0 if share is None else sizes.get(str(path), 0)
+    # One that is still to come may not be on the disk yet, nor its size be known.
+    if not size and (share is None or path.exists()):
+        stat = path.stat()
+        size = stat.st_size
+    probed = media_cache.get(str(path)) if share is None else None
     current = probed and (probed["size"], probed["mtime_ns"]) == (stat.st_size, stat.st_mtime_ns)
     return {
         "path": str(path),
         "name": name,
-        "size": stat.st_size,
-        "download": fraction,
+        "size": size,
+        "download": share,
         # Neither the film nor an episode; settled once all files of the title are known.
         "extra": False,
-        "season": parsed.season if parsed and parsed.episode is not None else None,
-        "episode": parsed.episode if parsed else None,
-        "lastEpisode": parsed.last_episode if parsed else None,
+        **_numbers(name),
         "episodeTitle": None,
         "episodeOverview": None,
         "airDate": None,
         "runtime": None,
         "still": False,
-        "strip": frames.strip(path).is_file(),
-        "media": json.loads(probed["metadata"]) if current and probed["metadata"] and fraction is None else None,
+        "strip": share is None and frames.strip(path).is_file(),
+        "media": json.loads(probed["metadata"]) if current and probed["metadata"] else None,
+        # Settled last, as it goes by all the rest.
+        "chinese": None,
         "subtitles": subtitles,
         "progress": {},
     }
@@ -288,15 +333,24 @@ def parse_entry(title_id: str, videos: Iterable[str]) -> ParsedName | None:
     return replace(parsed, season=None) if parsed and not seasons <= {parsed.season, 0} else parsed
 
 
-def heading(files: Iterable[Path]) -> dict | None:
-    """What the catalog calls the title a download brings; None when there is no video in it."""
-    videos = [path for path in files if _is_video(path) and title_of(str(path))]
+def in_order(files: Mapping[Path, int]) -> list[Path]:
+    """Those of a download's files, each given with its size, that the catalog has as videos, and in its order."""
+    root = config.DOWNLOAD_DIR.resolve()
+    videos = [
+        {"path": str(path), "name": path.name, "size": size, "media": None, **_numbers(path.name)}
+        for path, size in files.items()
+        if _is_video(path) and _visible_file(path, root) and parse_name(bookmarks.title_id(path))
+    ]
+    _settle(videos)
+    return [Path(video["path"]) for video in videos]
+
+
+def heading(videos: Sequence[Path]) -> dict | None:
+    """What the catalog calls the title these videos are; None when there are none."""
     if not videos:
         return None
     title_id = bookmarks.title_id(videos[0])
     parsed = parse_entry(title_id, [path.name for path in videos])
-    if parsed is None:
-        return None
     match = _match(title_id)
     return {"titleId": title_id, "title": match and match["title"] or parsed.title, "season": parsed.season}
 
@@ -325,13 +379,8 @@ def _base(title_id: str, kind: str, added: int, files: list[dict]) -> dict:
     }
 
 
-def _title(entry: Path, videos: list[Path], media_cache: dict) -> dict | None:
-    """None when its files go while they are being read."""
-    try:
-        files = [_file(path, media_cache) for path in videos]
-        added = int(max(path.stat().st_mtime for path in videos))
-    except FileNotFoundError:
-        return None
+def _settle(files: list[dict]) -> str:
+    """Tells the extras of a title from the rest and puts its files in order. Gives what kind of title they make."""
     kind = "show" if any(file["episode"] is not None for file in files) else "movie"
     probed = all(file["media"] for file in files)
     lengths = [file["media"]["duration"] if probed else file["size"] for file in files]
@@ -349,17 +398,33 @@ def _title(entry: Path, videos: list[Path], media_cache: dict) -> dict | None:
             file["path"],
         )
     )
+    return kind
+
+
+def _title(entry: Path, videos: list[Path], media_cache: dict, records: dict) -> dict | None:
+    """None when its files go while they are being read."""
+    try:
+        files = [_file(path, videos, media_cache) for path in videos]
+        # 0 as long as none of them is on the disk.
+        added = int(max((path.stat().st_mtime for path in videos if path.exists()), default=0))
+    except FileNotFoundError:
+        return None
+    kind = _settle(files)
+    for file in files:
+        if file["download"] is None and not file["extra"]:
+            file["chinese"] = chinese.of(file, records)
     return _base(entry.name, kind, added, files)
 
 
 def scan() -> list[dict]:
-    """The titles on disk: those still arriving, then the newest first."""
+    """The titles there are, with all that aria2 is still to bring: those arriving, then the newest first."""
     root = config.DOWNLOAD_DIR.resolve()
-    media_cache = _media_cache()
+    media_cache, records, coming = _media_cache(), chinese.records(), _coming(root)
     titles = [
         title
-        for entry in sorted(root.iterdir())
-        if (videos := _videos(entry, root)) and (title := _title(entry, videos, media_cache))
+        for name in {entry.name for entry in root.iterdir()} | coming.keys()
+        if (videos := _videos(root / name, coming.get(name, [])))
+        and (title := _title(root / name, videos, media_cache, records))
     ]
 
     def newest_first(title: dict) -> tuple[float, str]:
@@ -372,7 +437,7 @@ def scan() -> list[dict]:
 
 def scan_title(title_id: str) -> dict:
     found = _entry(title_id)
-    title = _title(*found, _media_cache()) if found else None
+    title = _title(*found, _media_cache(), chinese.records()) if found else None
     if title is None:
         raise NotFound("Title not found")
     return title
@@ -384,7 +449,7 @@ def _gone(row: sqlite3.Row) -> dict:
 
 
 def known_title(title_id: str) -> dict:
-    """The title on disk, else among the watched whose files are gone."""
+    """The title with its files, else among the watched whose files are gone."""
     if _entry(title_id) is None:
         with database() as db:
             if row := db.execute("SELECT * FROM watched WHERE title_id = ?", (title_id,)).fetchone():
@@ -436,7 +501,7 @@ def _dress(title: dict, match: sqlite3.Row, episodes: dict) -> None:
 
 
 def _view(viewer: str) -> dict:
-    """The titles on disk, then those somebody watched before their files went, each with what TMDB said about it and
+    """The titles there are, then those somebody watched before their files went, each with what TMDB said about it and
     how far everyone is; and the space there is."""
     people = auth.registry.people()
     records = bookmarks.read()
@@ -466,10 +531,12 @@ def _view(viewer: str) -> dict:
     return {"disk": {"free": disk.free, "total": disk.total}, "titles": list(titles.values())}
 
 
-def _on_disk(titles: list[dict]) -> set[tuple[str, int | None]]:
+def _files_of(titles: list[dict]) -> set[tuple[str, int | None]]:
     """The files of these titles, with a size once they are whole."""
     return {
-        (file["path"], file["size"] if file["download"] is None else None) for title in titles for file in title["files"]
+        (file["path"], file["size"] if file["download"] is None else None)
+        for title in titles
+        for file in title["files"]
     }
 
 
@@ -479,7 +546,7 @@ async def catalog(person: str) -> dict:
     revision = events.revision
     view = await run_in_threadpool(_view, person)
     # Files also come and go without aria2 or an upload.
-    if _on_disk(view["titles"]) != _seen:
+    if _files_of(view["titles"]) != _seen:
         wake()
     return {"revision": revision} | view
 
@@ -506,12 +573,12 @@ def _finish(person: str, title_id: str, files: list[dict]) -> None:
 
 
 def mark_watched(person: str, title_id: str) -> None:
-    """Finishes every file of a title on disk."""
+    """Finishes every file of a title."""
     _finish(person, title_id, scan_title(title_id)["files"])
 
 
 def mark_unwatched(person: str, title_id: str) -> None:
-    """Puts this person back at the start of a title on disk."""
+    """Puts this person back at the start of a title."""
     bookmarks.clear(person, [file["path"] for file in scan_title(title_id)["files"]])
 
 
@@ -541,37 +608,47 @@ def _remove(path: Path) -> None:
 
 def _delete(title: dict, files: list[dict]) -> None:
     """Deletes files of a title with their subtitles and everyone's records of them. Without a video left the title
-    goes with all that is in its folder, and stays in the catalog for everyone who had finished it."""
+    goes with all that is in its folder, and stays in the catalog for everyone who had finished it. Of files that have
+    not come yet there are only records."""
     entry = config.DOWNLOAD_DIR.resolve() / title["id"]
+    paths = [file["path"] for file in files]
     kept = [file for file in title["files"] if file not in files]
+    here = [file for file in files if Path(file["path"]).exists()]
+    freed = sum(Path(file["path"]).stat().st_size for file in here)
     records = bookmarks.read()
     if kept:
-        for file in files:
+        for file in here:
             _remove(Path(file["path"]))
-    elif entry.is_dir() and not entry.is_symlink():
+    elif here and entry.is_dir() and not entry.is_symlink():
         shutil.rmtree(entry)
-    else:
+    elif here:
         entry.unlink()
     used = {subtitle["path"] for file in kept for subtitle in file["subtitles"]}
-    for path in {subtitle["path"] for file in files for subtitle in file["subtitles"]} - used:
+    for path in {subtitle["path"] for file in here for subtitle in file["subtitles"]} - used:
         _remove(Path(path))
     if kept:
-        bookmarks.forget([file["path"] for file in files])
+        bookmarks.forget(paths)
     else:
         _control_file(entry).unlink(missing_ok=True)
         bookmarks.delete_title(title, records)
+    chinese.forget(paths)
     with database() as db:
-        db.executemany("DELETE FROM media WHERE path = ?", [(file["path"],) for file in files])
+        db.executemany("DELETE FROM media WHERE path = ?", [(path,) for path in paths])
     names = ", ".join(file["name"] for file in files) if kept else title["id"]
-    logger.info("Deleted %s, freeing %d bytes", names, sum(file["size"] for file in files))
+    logger.info("Deleted %s, freeing %d bytes", names, freed)
 
 
 def delete_title(title_id: str) -> None:
-    title = scan_title(title_id)
-    _delete(title, title["files"])
+    """Deletes what there is of a title. All of it may have gone with its download already."""
+    with suppress(NotFound):
+        title = scan_title(title_id)
+        _delete(title, title["files"])
 
 
 def delete_file(video: Path) -> None:
+    """Deletes a file of a title, unless it has gone with its download already."""
+    if not video.exists():
+        return
     title = scan_title(bookmarks.title_id(video))
     files = [file for file in title["files"] if file["path"] == str(video)]
     if not files:
@@ -588,14 +665,15 @@ def delete_subtitle(path: Path) -> None:
         if any(subtitle["path"] == str(path) for subtitle in file["subtitles"])
     ]
     _remove(path)
+    chinese.refuse(path)
     bookmarks.forget_subtitle(path.name, videos)
     logger.info("Deleted %s", path.name)
 
 
 def delete_download(files: Iterable[Path]) -> None:
-    """Deletes what has arrived of a download. Files it had not begun to write were here before, and stay."""
+    """Deletes the files of a download, and everyone's records of its videos, which they may have before those come."""
     root = config.DOWNLOAD_DIR.resolve()
-    files = {path for path in files if root in path.parents and under_way(path)}
+    files = {path for path in files if root in path.parents}
     for title_id in {bookmarks.title_id(path) for path in files}:
         with suppress(NotFound):
             title = scan_title(title_id)
@@ -754,7 +832,10 @@ async def _fetch_art(client: httpx.AsyncClient, pictures: Iterable[tuple[str, st
     limit = asyncio.Semaphore(8)
 
     async def fetch(kind: str, source: str) -> bool:
-        async with limit:
+        async with limit, _picture_locks.setdefault((kind, source), asyncio.Lock()):
+            # Whoever else has got it meanwhile tells of it.
+            if tmdb.art(kind, source) is not None:
+                return False
             try:
                 await tmdb.fetch_art(client, kind, source)
             except (httpx.HTTPError, OSError) as error:
@@ -796,8 +877,9 @@ async def _ask(title: dict, match: dict | None, client: httpx.AsyncClient) -> tu
     return match, new
 
 
-async def _fetch(title: dict, client: httpx.AsyncClient) -> bool:
-    """Gets what TMDB has not said or shown of a title yet, and says whether it gained anything."""
+async def _fetch(title: dict, client: httpx.AsyncClient) -> tuple[bool, set[tuple[str, str]]]:
+    """Gets what TMDB has not said of a title yet, and its cover, backdrop and logo. Gives whether it gained anything,
+    and the faces and stills it still lacks."""
     before = await run_in_threadpool(_match, title["id"])
     try:
         match, new = await _ask(title, before, client)
@@ -807,8 +889,16 @@ async def _fetch(title: dict, client: httpx.AsyncClient) -> bool:
         match = await run_in_threadpool(_match, title["id"])
         new = match != before
     if match is None or match["tmdb_id"] is None:
-        return new
-    return await _fetch_art(client, await run_in_threadpool(_missing_art, title, match)) or new
+        return new, set()
+    missing = await run_in_threadpool(_missing_art, title, match)
+    own = {(kind, source) for kind, source in missing if kind in ("poster", "backdrop", "logo")}
+    return await _fetch_art(client, own) or new, missing - own
+
+
+async def _fetch_whole(title: dict, client: httpx.AsyncClient) -> None:
+    """Gets a title all it lacks in one go, for somebody who waits for it."""
+    _, missing = await _fetch(title, client)
+    await _fetch_art(client, missing)
 
 
 def _title_lock(title_id: str) -> asyncio.Lock:
@@ -816,13 +906,32 @@ def _title_lock(title_id: str) -> asyncio.Lock:
 
 
 async def _fetch_all(titles: list[dict]) -> None:
+    """Gets what TMDB has not said or shown of the titles yet, four at a time. The faces and stills of one keep no other
+    from its name and cover."""
     if not config.TMDB_TOKEN:
         return
-    async with tmdb.client() as client:
-        for title in titles:
-            async with _title_lock(title["id"]):
-                if await _fetch(title, client):
-                    events.changed("catalog")
+    names, pictures = asyncio.Semaphore(4), asyncio.Semaphore(1)
+
+    async def fetch(title: dict) -> None:
+        try:
+            async with names, _title_lock(title["id"]):
+                new, missing = await _fetch(title, client)
+            # Told at once when there is a cover to show, else together with the rest.
+            if new and await run_in_threadpool(artwork, title["id"], "poster"):
+                events.changed("catalog")
+                new = False
+            if missing:
+                async with pictures:
+                    new = await _fetch_art(client, missing) or new
+            if new:
+                events.changed("catalog")
+        except Exception:
+            logger.exception("Looking up %s failed", title["id"])
+
+    async with tmdb.client() as client, asyncio.TaskGroup() as tasks:
+        # One that an earlier round is still at would only keep the others waiting.
+        for title in sorted(titles, key=lambda title: _title_lock(title["id"]).locked()):
+            tasks.create_task(fetch(title))
 
 
 def _probe(file: dict) -> bool:
@@ -848,7 +957,9 @@ def _probe(file: dict) -> bool:
         logger.warning("Media probe failed for %s: %s", path, error)
         return False
     with database() as db:
-        db.execute("INSERT OR REPLACE INTO media VALUES (?, ?, ?, ?)", (*key, json.dumps(metadata) if metadata else None))
+        db.execute(
+            "INSERT OR REPLACE INTO media VALUES (?, ?, ?, ?)", (*key, json.dumps(metadata) if metadata else None)
+        )
     return metadata is not None
 
 
@@ -859,10 +970,11 @@ async def _probe_all(titles: list[dict]) -> None:
         async with limit:
             return await run_in_threadpool(_probe, file)
 
-    for title in titles:
-        files = [file for file in title["files"] if file["media"] is None and file["download"] is None]
-        if any(await asyncio.gather(*map(probe, files))):
-            events.changed("catalog")
+    async with _probing:
+        for title in titles:
+            files = [file for file in title["files"] if file["media"] is None and file["download"] is None]
+            if any(await asyncio.gather(*map(probe, files))):
+                events.changed("catalog")
 
 
 def _known_titles() -> list[dict]:
@@ -877,24 +989,30 @@ async def catch_up() -> None:
     """Goes over the titles once and gets what TMDB and ffprobe have not said about them."""
     global _seen
     titles = await run_in_threadpool(_known_titles)
-    _seen = _on_disk(titles)
+    _seen = _files_of(titles)
     async with asyncio.TaskGroup() as tasks:
         tasks.create_task(_probe_all(titles))
         tasks.create_task(_fetch_all(titles))
 
 
 async def keep_up() -> None:
-    """Catches up at the start, when woken, and every hour for what failed or may be news by then."""
-    global _awake
-    _awake = asyncio.Event()
-    while True:
-        _awake.clear()
+    """Catches up at the start, when woken, and every hour for what failed or may be news by then. No round waits for
+    the one before it, which may be reading a large file when a new title comes."""
+    global _awake, _probing
+    _awake, _probing = asyncio.Event(), asyncio.Lock()
+
+    async def go_over() -> None:
         try:
             await catch_up()
         except Exception:
             logger.exception("Going over the titles failed")
-        with suppress(TimeoutError):
-            await asyncio.wait_for(_awake.wait(), 3600)
+
+    async with asyncio.TaskGroup() as rounds:
+        while True:
+            _awake.clear()
+            rounds.create_task(go_over())
+            with suppress(TimeoutError):
+                await asyncio.wait_for(_awake.wait(), 3600)
 
 
 def artwork(
@@ -981,7 +1099,7 @@ async def set_match(title_id: str, tmdb_id: int) -> None:
                 raise TMDBError(f"details failed: {error!r}") from error
             except _TMDB_FAILURES as error:
                 raise TMDBError(f"details failed: {error!r}") from error
-            await _fetch(title, client)
+            await _fetch_whole(title, client)
 
 
 def _drop_manual(title_id: str) -> None:
@@ -995,4 +1113,4 @@ async def drop_match(title_id: str) -> None:
         title = await run_in_threadpool(known_title, title_id)
         await run_in_threadpool(_drop_manual, title_id)
         async with tmdb.client() as client:
-            await _fetch(title, client)
+            await _fetch_whole(title, client)

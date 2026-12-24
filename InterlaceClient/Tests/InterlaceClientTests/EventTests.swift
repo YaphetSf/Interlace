@@ -14,15 +14,16 @@ private func event(_ name: String, _ fixtureName: String) throws -> String {
 }
 
 @Test func eachKindOfEventDecodes() throws {
-    let stream = try event("player", "player-active") + event("downloads", "downloads")
+    let stream = try event("player", "player-active") + event("downloads", "downloads") + event("subtitles", "subtitles")
         + "event: catalog\r\ndata: {\"revision\":1760000000000}\r\n\r\n"
     let heard = try changes(in: stream)
     let player = try decodeFixture("player-active", as: PlayerState.self)
-    #expect(heard.count == 3)
+    #expect(heard.count == 4)
     guard case .player(let state) = heard.first else { Issue.record("The player comes first"); return }
     #expect(state.file == player.file && state.next == player.next && state.time == player.time)
     #expect(heard[1] == .downloads(try decodeFixture("downloads", as: [DownloadItem].self)))
-    #expect(heard[2] == .catalog(revision: 1_760_000_000_000))
+    #expect(heard[2] == .subtitles(try decodeFixture("subtitles", as: [SubtitleJob].self)))
+    #expect(heard[3] == .catalog(revision: 1_760_000_000_000))
 }
 
 @Test func keepalivesAndEventsOfOtherNamesArePassedOver() throws {

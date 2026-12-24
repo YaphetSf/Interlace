@@ -13,8 +13,8 @@ def sidecar(name, label):
     return {"path": f"/films/{name}", "name": name, "label": label}
 
 
-def video(name, sidecars=(), streams=()):
-    return {"name": name, "subtitles": list(sidecars), "media": {"subtitles": list(streams)}}
+def video(name, sidecars=(), streams=(), chinese=None):
+    return {"name": name, "subtitles": list(sidecars), "media": {"subtitles": list(streams)}, "chinese": chinese}
 
 
 def stream(index, language, title=None):
@@ -39,14 +39,20 @@ def test_kodis_list_is_told_without_its_marks():
         {"kind": "sidecar", "label": "Simplified.zh", "name": "Show.S01E01.Simplified.zh.srt"},
         {"kind": "stream", "index": 3, "language": "eng"},
     ]
-    assert [entry.path for entry in subtitles] == [f"/films/{sidecar['name']}" for sidecar in file["subtitles"]] + [None]
+    assert [entry.path for entry in subtitles] == [f"/films/{sidecar['name']}" for sidecar in file["subtitles"]] + [
+        None
+    ]
     assert all(entry.listed for entry in subtitles)
 
 
 def test_files_kodi_has_not_found_come_after_its_own():
     file = video(
         "Show.S01E01.mkv",
-        [sidecar("Show.S01E01.en.srt", "en"), sidecar("2_English.srt", "English"), sidecar("3_English.srt", "English 2")],
+        [
+            sidecar("Show.S01E01.en.srt", "en"),
+            sidecar("2_English.srt", "English"),
+            sidecar("3_English.srt", "English 2"),
+        ],
     )
     subtitles = offered([kodi(0, "eng", "(External)")], file)
     assert shown(subtitles) == [(0, "eng", ""), (1, "", "English"), (2, "", "English 2")]
@@ -59,6 +65,31 @@ def test_files_kodi_has_not_found_come_after_its_own():
     again = offered([kodi(0, "eng", "(External)"), kodi(1, "", "3_English (External)")], file)
     assert shown(again) == [(0, "eng", ""), (1, "", "English 2"), (2, "", "English")]
     assert again[1].choice == subtitles[2].choice
+
+
+@pytest.mark.parametrize(
+    ("source", "by", "name"),
+    [
+        ("translated", "Opus 5.6", "Opus 5.6"),
+        ("fansub", "霧港字幕组", "霧港字幕组"),
+        ("fansub", None, "Fansub"),
+        # With the film's own words under the Chinese it has or came with.
+        ("embedded", None, "Bilingual"),
+        ("supplied", None, "Bilingual"),
+    ],
+)
+def test_one_that_was_made_here_has_the_name_of_who_made_it(source, by, name):
+    english, chinese = sidecar("Film.en.srt", "en"), sidecar("Film.zh.srt", "zh")
+    made = {"source": source, "by": by, "path": chinese["path"], "error": None}
+    file = video("Film.mkv", [english, chinese], chinese=made)
+    # Whether Kodi has it yet or not.
+    for listed in ([kodi(0, "eng", "(External)")], [kodi(0, "eng", "(External)"), kodi(1, "chi", "(External)")]):
+        subtitles = offered(listed, file)
+        assert shown(subtitles) == [(0, "eng", ""), (1, "chi", name)]
+        assert subtitles[1].choice == {"kind": "sidecar", "label": "zh", "name": "Film.zh.srt"}
+    # One that came with the film is what Kodi calls it.
+    supplied = {"source": "supplied", "by": None, "path": None, "error": None}
+    assert shown(offered(listed, file | {"chinese": supplied})) == [(0, "eng", ""), (1, "chi", "")]
 
 
 def test_one_that_is_deleted_is_not_offered_though_kodi_lists_it():

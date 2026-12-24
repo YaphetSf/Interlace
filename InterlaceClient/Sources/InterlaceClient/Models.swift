@@ -13,8 +13,8 @@ public struct DownloadItem: Codable, Equatable, Identifiable, Sendable {
     public let gid: String
     /// The torrent's or the file's own name, what a link calls it until somebody has answered for that.
     public let name: String
-    /// The title it brings, by the id, name and season the catalog has for it. The catalog holds it once a file of it
-    /// is on disk. nil when it brings no video, or it is not known yet; `title` is `name` then.
+    /// The title it brings, by the id, name and season the catalog has for it, which holds it from then on. nil when it
+    /// brings no video, or it is not known yet; `title` is `name` then.
     public let titleId: String?
     public let title: String
     public let season: Int?
@@ -25,6 +25,8 @@ public struct DownloadItem: Codable, Equatable, Identifiable, Sendable {
     public let speed: Int64
     /// Seconds until it is whole; nil when that cannot be told.
     public let left: Int?
+    /// The videos it brings, in the order of the catalog. None while it is not known what a link stands for.
+    public let files: [DownloadFile]
     public let isTorrent: Bool
     /// Why it failed, as a sentence.
     public let error: String?
@@ -32,9 +34,20 @@ public struct DownloadItem: Codable, Equatable, Identifiable, Sendable {
     public var id: String { gid }
 
     enum CodingKeys: String, CodingKey {
-        case gid, name, titleId, title, season, status, total, completed, progress, speed, left, error
+        case gid, name, titleId, title, season, status, total, completed, progress, speed, left, files, error
         case isTorrent = "is_torrent"
     }
+}
+
+/// One video of a download.
+public struct DownloadFile: Codable, Equatable, Identifiable, Sendable {
+    /// The catalog's path for it.
+    public let path: String
+    public let size: Int64
+    /// How much of it has arrived, from 0 to 1.
+    public let share: Double
+
+    public var id: String { path }
 }
 
 public enum DownloadStatus: String, Codable, Equatable, Sendable {
@@ -189,6 +202,8 @@ public struct CatalogFile: Codable, Equatable, Identifiable, Sendable {
     public let strip: Bool
     public let media: CatalogMedia?
     public let subtitles: [CatalogSubtitle]
+    /// Where its Chinese subtitle is from. nil while that is not known, for an extra, and for a film in Chinese.
+    public let chinese: ChineseSubtitle?
     /// Everyone's bookmark in it, by person.
     public let progress: [String: PlaybackProgress]
 
@@ -244,6 +259,61 @@ public struct CatalogSubtitle: Codable, Equatable, Identifiable, Sendable {
     public var id: String { path }
 }
 
+/// The Chinese subtitle of a film or an episode. The server sees to one by itself once the file is whole: what the file
+/// has or came with, else a fansub's that fits it, else a translation, each with the film's own words under the Chinese
+/// where these are known as text. It is what is shown until somebody chooses.
+public struct ChineseSubtitle: Codable, Equatable, Sendable {
+    public enum Source: String, Codable, Equatable, Sendable {
+        /// A track of the film.
+        case embedded
+        /// A file that came with it, or that somebody added.
+        case supplied
+        case fansub, translated
+        /// A source newer than this client.
+        case other
+
+        public init(from decoder: any Decoder) throws {
+            self = Self(rawValue: try decoder.singleValueContainer().decode(String.self)) ?? .other
+        }
+    }
+
+    /// nil when there is none to be had; `error` says why.
+    public let source: Source?
+    /// The fansub's name, or the model's that translated it. nil when that is not known.
+    public let by: String?
+    /// Which of the file's `subtitles` was made on the server for it; nil when a track of the film, or a file that came
+    /// with it, is shown as it is.
+    public let path: CatalogSubtitle.ID?
+    /// Why there is none, as a sentence.
+    public let error: String?
+}
+
+/// A Chinese subtitle on its way.
+public struct SubtitleJob: Codable, Equatable, Identifiable, Sendable {
+    public enum Stage: String, Codable, Equatable, Sendable {
+        /// Another one's turn comes first, or what it needs does not answer now.
+        case waiting
+        /// Looking for one that fits the film.
+        case finding
+        case translating
+        /// A stage newer than this client.
+        case other
+
+        public init(from decoder: any Decoder) throws {
+            self = Self(rawValue: try decoder.singleValueContainer().decode(String.self)) ?? .other
+        }
+    }
+
+    /// The video it is for, and that one's title.
+    public let path: CatalogFile.ID
+    public let titleId: CatalogTitle.ID
+    public let stage: Stage
+    /// How far this stage is, from 0 to 1.
+    public let share: Double
+
+    public var id: String { path }
+}
+
 public struct PlaybackProgress: Codable, Equatable, Sendable {
     public let position: Double
     public let duration: Double
@@ -295,8 +365,8 @@ public enum SubtitleChoice: Codable, Equatable, Sendable {
 
 public struct SubtitleChoiceRecord: Codable, Equatable, Sendable {
     public let path: String
-    /// nil when neither the file nor another file of its title has a choice, or the choice is a kind
-    /// this client predates.
+    /// What was chosen for the file, or for another file of its title, else its Chinese subtitle. nil when it has none
+    /// either, or the choice is a kind this client predates.
     public let subtitle: SubtitleChoice?
 
     public init(from decoder: any Decoder) throws {
@@ -326,6 +396,8 @@ public struct SubtitleUploadResponse: Codable, Equatable, Sendable {
 public enum InterlaceChange: Equatable, Sendable {
     case player(PlayerState)
     case downloads([DownloadItem])
+    /// The Chinese subtitles on their way, in the order they are made. What becomes of one is in the catalog.
+    case subtitles([SubtitleJob])
     /// The catalog is another one now, to be read when its `revision` is not this.
     case catalog(revision: Int)
 }

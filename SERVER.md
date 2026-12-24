@@ -24,6 +24,8 @@ Interlace 既是这个项目，也是跑这个项目的那台机器（主机名 
 
 重启后端：`XDG_RUNTIME_DIR=/run/user/1000 systemctl --user restart interlace`
 
+aria2 的配置是 `~/.aria2/aria2.conf`。`bt-save-metadata=true` 和 `bt-load-saved-metadata=true` 让它把磁力链接查到的种子存进下载目录，重启后直接读回来。没有这两行，aria2 重启后要重新去查，查到之前那个下载没有名字也没有文件，片子会先从片库里消失。
+
 ### 谁能访问
 
 后端监听所有网卡，家里 LAN 可直接访问，也接受主机名。除 Kodi 回环 relay 外，每个 API（包括 `/api/health`）都要求 `Authorization: Bearer <key>`；有效设备密钥即可访问，不再检查来源网络、Host 或 `X-Incandenza`。缺少、未知或已撤销的密钥统一返回 401 和 `{"detail": "device key required"}`；认识的密钥既不是 admin、`services` 里也没有 `media` 时，返回 403 和 `{"detail": "service not granted"}`。
@@ -34,11 +36,17 @@ Kodi 获取的 `GET` / `HEAD /api/stream/relay/{token}` 不需要设备密钥，
 
 ## 片库数据、TMDB token 和 ffprobe
 
-- **数据**：`DATA_DIR` 默认 `~/.local/share/interlace`，里面是 `library.db`（TMDB 匹配、季、集、媒体探测是全家共用的；书签、字幕选择、上次和谁一起看按人存，人的 id 就是设备表里的钥匙名）和 `art/`（海报、背景图、logo、人物头像、剧照的缓存，可以随时清空，后端会重新拉）。`frames/` 是从视频里截的单张画面，留最近 200 张；`strips/` 是每个视频一张的预览图（60 格），电视和手机都没人在看时后台慢慢做，视频删了它跟着删。电视上正在看什么、谁在看也是 `library.db` 里的一行（`sitting`），后端或 Kodi 重启后接着记书签。
+- **数据**：`DATA_DIR` 默认 `~/.local/share/interlace`，里面是 `library.db`（TMDB 匹配、季、集、媒体探测、中文字幕从哪来是全家共用的；书签、字幕选择、上次和谁一起看按人存，人的 id 就是设备表里的钥匙名）和 `art/`（海报、背景图、logo、人物头像、剧照的缓存，可以随时清空，后端会重新拉）。`frames/` 是从视频里截的单张画面，留最近 200 张；`strips/` 是每个视频一张的预览图（60 格），电视和手机都没人在看时后台慢慢做，视频删了它跟着删。电视上正在看什么、谁在看也是 `library.db` 里的一行（`sitting`），后端或 Kodi 重启后接着记书签。
 - **看过和删除**：后端从不自己删文件，只有客户端调 `DELETE /api/catalog/title`（整部）、`DELETE /api/catalog/file`（一个文件）或 `DELETE /api/catalog/subtitle`（一个字幕），或者取消一个还没下完的下载（`DELETE /api/downloads/{gid}`，连已经下到的一起删）才删。删掉片子后，每个看完过它的人在 `library.db` 的 `watched` 表里各留一条，海报等图片也留着。删了什么看 `journalctl --user -u interlace | grep Deleted`。
 - **人**：设备表里带 `person` 的钥匙各是一个人，去掉 `person` 或删掉钥匙，那个人就不再出现，记录还在。分人之前的共用记录在 2026-12-22 归到了 `ding`。
 - **TMDB**：`TMDB_TOKEN`（TMDB API Read Access Token）在 `~/Interlace/.env`；没有它片库照样返回解析出的名字，只是没有图。`TMDB_LANGUAGE` 默认 `en-US`。客户端从不直连 TMDB。后端在后台拉：启动时、有新文件时、以及每小时补一次没拉到的；正在播的季每天最多再问一次。
 - **ffprobe 和 ffmpeg**：Ubuntu 的 `ffmpeg` 包（`sudo apt install ffmpeg`），跟系统一起更新；探测在后台跑，同时两个，按路径、大小和 mtime 缓存。
+- **中文字幕**：视频下完、探测过以后，后台一个一个地给它们配中文字幕，先做最新的片子，有人在看也照做，费力的活都用 `nice` 19。中文先用片子自带的，再用跟它一起来的；都没有就到迅雷字幕库里找对得上的字幕组版本，再没有就让 Claude 翻译片子的原文台词（片子自己没有文本的，从迅雷字幕库或 OpenSubtitles 找；没标语言的，按 TMDB 的原始语言算）。做出来的都是双语，中文在上，原文在下，电视上中文大、原文小；中文漏掉的台词由 Claude 补上。文件是视频旁边的 `<视频名>.zh.srt`，这个名字被片子带来的字幕占了就用 `<视频名>.zh-Hans.srt`，从不覆盖别的文件。自带的中文已经是双语、是图形字幕，或者哪里都找不到原文的，就照原样显示。
+  - 翻译经过 Incandenza hub：`~/Interlace/.env` 里的 `HUB_URL` 是它的地址，`HUB_KEY` 是这台机器的设备钥匙，`services` 里要有 `translate`。缺一个就不翻译，没有字幕组版本的片子一直等着。
+  - `library.db` 的 `chinese` 表里每个视频一行：来源（`source`）、谁做的（`maker`）、哪个文件、什么时候做的、用的是片子自带的哪条中文（`own`，轨道号或文件）、为什么没有（`error`）、试过几次、哪些来源的被人删过（`refused`）。字幕组的删掉后换成翻译，翻译的删掉后就不再做，用自带中文做的删掉后照原样显示自带的。`subtitle_files` 表记着每个字幕文件是不是中文、是不是双语。
+  - 字幕库或 hub 没应答，10 分钟后再试，字幕库三次都没应答就直接翻译；Claude 的额度用完，等到它恢复；没有台词可翻或者出了错，一天后再试，之后每次间隔翻倍。想马上再试，或者重做一个做好的：删掉 `chinese` 表里那一行（做好的连字幕文件一起删），再重启后端。
+  - 做到哪了：`journalctl --user -u interlace -f | grep -E 'interlace\.(chinese|dialogue|fansubs|translator)'`。每个视频依次记下开始找、台词有几行、字幕组有没有对得上的、要翻几行，最后是来源和用时，或者为什么没有、推迟到几点。
+  - 全部结果：`cd ~/.local/share/interlace && ~/Interlace/backend/.venv/bin/python -c 'import sqlite3; [print(*row, sep=" | ") for row in sqlite3.connect("file:library.db?mode=ro", uri=True).execute("SELECT source, maker, error, tries, refused, path FROM chinese")]'`
 - **部署后端改动**：push 之后在 Mac 上跑 `scripts/deploy.sh`。它在 interlace 上 `git pull --ff-only`，按 `backend/uv.lock` 装依赖，装 `systemd/interlace.service`，重启后端，最后核对装好的包和锁文件一致。改动碰到 `library.db` 的 schema 时先备份它，两个人的书签只有这一份：
   `cd ~/.local/share/interlace && ~/Interlace/backend/.venv/bin/python -c 'import sqlite3, sys; sqlite3.connect("library.db").execute("VACUUM INTO ?", sys.argv[1:])' library.db.bak-$(date +%Y%m%d-%H%M%S)`
 

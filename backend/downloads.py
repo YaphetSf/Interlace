@@ -1,4 +1,4 @@
-"""What aria2 is fetching: the list the phones show, and how much of every file has arrived."""
+"""What aria2 is fetching: the list the phones show, and what the catalog can count on before it is here."""
 
 import asyncio
 import hashlib
@@ -6,6 +6,7 @@ import logging
 import re
 from contextlib import suppress
 from pathlib import Path
+from typing import NamedTuple
 from urllib.parse import unquote, urlsplit
 
 import httpx
@@ -20,6 +21,7 @@ logger = logging.getLogger("interlace.downloads")
 aria2 = Aria2()
 # The unfinished downloads, as last read.
 listed: list[dict] = []
+# Held while the list is read and while a download is ended, so that nobody reads back in what is being deleted.
 _reading = asyncio.Lock()
 _awake: asyncio.Event | None = None
 # Its other two, complete and removed, are over.
@@ -38,6 +40,13 @@ _LOOKUP = "[METADATA]"
 
 class Refused(ValueError):
     """What was asked for cannot be done, in a sentence for whoever asked."""
+
+
+class _File(NamedTuple):
+    # In bytes, 0 as long as its server has not said.
+    size: int
+    # How much of it has arrived, 0 to 1.
+    share: float
 
 
 def _is_unfinished(download: dict) -> bool:
@@ -62,10 +71,10 @@ def _link_name(download: dict) -> str:
     return unquote(link.path).rstrip("/").rsplit("/", 1)[-1] or link.hostname or download["gid"]
 
 
-def _files(download: dict) -> dict[Path, float]:
-    """How much of each file has arrived. A link has none until its server has answered."""
+def _files(download: dict) -> dict[Path, _File]:
+    """What a download brings. A link has no files until its server has answered."""
     return {
-        Path(file["path"]).resolve(): int(file["completedLength"]) / max(int(file["length"]), 1)
+        Path(file["path"]).resolve(): _File(size := int(file["length"]), int(file["completedLength"]) / max(size, 1))
         for file in download["files"]
         if file["path"] and not _is_lookup(download)
     }
@@ -80,52 +89,68 @@ def _item(download: dict) -> dict:
         # What comes meanwhile is only the list of its files.
         total = completed = speed = 0
         status = "waiting" if status == "downloading" else status
-    files = list(_files(download))
-    name = download.get("bittorrent", {}).get("info", {}).get("name") or (files[0].name if files else _link_name(download))
+    files = _files(download)
+    videos = library.in_order({path: file.size for path, file in files.items()})
+    first = next(iter(files), None)
+    name = download.get("bittorrent", {}).get("info", {}).get("name") or (first.name if first else _link_name(download))
     return {
         "gid": download["gid"],
         "name": name,
-        **(library.heading(files) or {"titleId": None, "title": name, "season": None}),
+        **(library.heading(videos) or {"titleId": None, "title": name, "season": None}),
         "status": status,
         "total": total,
         "completed": completed,
         "progress": round(completed / total * 100, 1) if total else 0,
         "speed": speed,
         "left": (total - completed) // speed if speed and total else None,
+        "files": [{"path": str(path), "size": files[path].size, "share": files[path].share} for path in videos],
         "is_torrent": "bittorrent" in download,
         "error": _ERRORS.get(download.get("errorCode"), download.get("errorMessage")) or None,
     }
 
 
-def _arriving(downloads: list[dict]) -> dict[str, float]:
-    fractions: dict[str, float] = {}
+def _own(download: dict) -> dict[Path, _File]:
+    """The files a download writes or is still to write. aria2 also names those it never will: a torrent's that were
+    here before it, and what one that has failed had not begun."""
+
+    def is_own(path: Path) -> bool:
+        return library.begun(path) if path.exists() else download["status"] != "error"
+
+    # One at work has found none here before it.
+    return {path: file for path, file in _files(download).items() if download["status"] == "active" or is_own(path)}
+
+
+def _read(downloads: list[dict]) -> tuple[list[dict], dict[str, _File]]:
+    files: dict[str, _File] = {}
     for download in downloads:
-        for path, fraction in _files(download).items():
-            # It also names files it never touched: a torrent's that has not begun, or that it refused because they
-            # were here. Of the same torrent added twice the one at work counts.
-            if download["status"] == "active" or library.under_way(path):
-                fractions[str(path)] = max(fraction, fractions.get(str(path), 0))
-    return fractions
+        for path, file in _own(download).items():
+            # Of the same torrent added twice the one at work counts.
+            files[str(path)] = max(file, files.get(str(path), file))
+    return [_item(download) for download in downloads if _is_unfinished(download)], files
 
 
 def _missing(arriving: dict[str, float]) -> set[str]:
-    return {path for path, fraction in arriving.items() if fraction < 1}
+    return {path for path, share in arriving.items() if share < 1}
 
 
-def _read(downloads: list[dict]) -> tuple[list[dict], dict[str, float]]:
-    return [_item(download) for download in downloads if _is_unfinished(download)], _arriving(downloads)
+async def _take(downloads: list[dict], changed: bool = False) -> None:
+    """Has the phones and the catalog go by these downloads. `changed` when the catalog is another in any case."""
+    global listed
+    listed, files = await run_in_threadpool(_read, downloads)
+    before = library.arriving
+    # The sizes come first: whoever finds a file that is arriving looks for its size next.
+    library.sizes = {path: file.size for path, file in files.items() if file.size}
+    library.arriving = {path: file.share for path, file in files.items()}
+    if changed or _missing(before) != _missing(library.arriving):
+        events.changed("catalog")
+        library.wake()
 
 
 async def refresh() -> bool:
     """Reads aria2's list, and says whether aria2 is at work."""
-    global listed
     async with _reading:
         downloads = [download for download in await aria2.downloads() if download["status"] in _STATUS]
-        listed, arriving = await run_in_threadpool(_read, downloads)
-        before, library.arriving = library.arriving, arriving
-        if _missing(before) != _missing(arriving):
-            events.changed("catalog")
-            library.wake()
+        await _take(downloads)
     return any(download["status"] in ("active", "waiting") and _is_unfinished(download) for download in downloads)
 
 
@@ -182,7 +207,7 @@ async def _is_page(uri: str) -> bool:
     try:
         async with httpx.AsyncClient(follow_redirects=True) as client, client.stream("GET", uri) as answer:
             kind, use = (answer.headers.get(name, "").lower() for name in ("content-type", "content-disposition"))
-    except (httpx.HTTPError, httpx.InvalidURL):
+    except httpx.HTTPError, httpx.InvalidURL:
         return False
     # Many a script says of every file it hands out that it is a page.
     return answer.is_success and kind.startswith("text/html") and not use.startswith("attachment")
@@ -211,30 +236,37 @@ async def resume(gid: str) -> None:
 
 async def remove(gid: str) -> None:
     """Ends a download and deletes what had arrived of it; a finished one only leaves aria2's list."""
-    downloads = await aria2.downloads()
-    download = next((download for download in downloads if download["gid"] == gid), None)
-    if download is None:
-        raise library.NotFound("That download is gone")
-    await _end(download)
-    if _is_unfinished(download):
-        others = [other for other in downloads if other is not download and other["status"] in _STATUS]
-        await run_in_threadpool(_delete, download, others)
-        events.changed("catalog")
-    # A magnet link may have been found out since the phone saw it.
-    for follower in download.get("followedBy", []):
-        await remove(follower)
+    async with _reading:
+        others = {download["gid"]: download for download in await aria2.downloads()}
+        if gid not in others:
+            raise library.NotFound("That download is gone")
+        gids, ended = [gid], []
+        while gids:
+            if download := others.pop(gids.pop(), None):
+                await _end(download)
+                ended.append(download)
+                # A magnet link may have been found out since the phone saw it.
+                gids += download.get("followedBy", [])
+        await _delete([download for download in ended if _is_unfinished(download)], list(others.values()))
     _wake()
 
 
 async def drop(title_id: str) -> None:
-    """Ends the downloads that have the files of a title open, which is about to be deleted."""
-    if not library.under_way(config.DOWNLOAD_DIR.resolve() / title_id):
+    """Ends the downloads of a title that is about to be deleted, and deletes what they brought of it."""
+    top = config.DOWNLOAD_DIR.resolve() / title_id
+    # One whose files were here before it writes nothing now, but would once they are gone.
+    if not library.under_way(top) and all(item["titleId"] != title_id for item in listed):
         return
-    for download in await aria2.downloads():
-        titles = {library.title_of(str(path)) for path in _files(download)}
-        if download["status"] in _STATUS and title_id in titles:
+    async with _reading:
+        ended, others = [], []
+        for download in await aria2.downloads():
+            of_it = any(path == top or top in path.parents for path in _files(download))
+            (ended if of_it and download["status"] in _STATUS else others).append(download)
+        for download in ended:
             await _end(download)
-            await run_in_threadpool(_delete_torrent, download)
+        # Whoever deletes the title meets the same trouble again, and can say so.
+        with suppress(OSError):
+            await _delete(ended, others)
     _wake()
 
 
@@ -252,10 +284,21 @@ async def _end(download: dict) -> None:
         await aria2.forget(gid)
 
 
-def _delete(download: dict, others: list[dict]) -> None:
-    library.delete_download(set(_files(download)) - {path for other in others for path in _files(other)})
-    if not any(other.get("infoHash") == download.get("infoHash") for other in others):
-        _delete_torrent(download)
+async def _delete(downloads: list[dict], others: list[dict]) -> None:
+    """Deletes what downloads that have ended brought. The others are all there is then."""
+    others = [other for other in others if other["status"] in _STATUS]
+    try:
+        await run_in_threadpool(_delete_files, downloads, others)
+    finally:
+        await _take(others, changed=bool(downloads))
+
+
+def _delete_files(downloads: list[dict], others: list[dict]) -> None:
+    for download in downloads:
+        if not any(other.get("infoHash") == download.get("infoHash") for other in others):
+            _delete_torrent(download)
+    needed = {path for other in others for path in _files(other)}
+    library.delete_download({path for download in downloads for path in _own(download)} - needed)
 
 
 def _delete_torrent(download: dict) -> None:
@@ -290,6 +333,6 @@ def info_hash(torrent: bytes) -> str | None:
             if torrent[at:value] == b"4:info":
                 return hashlib.sha1(torrent[value : after(value)]).hexdigest()
             at = after(value)
-    except (ValueError, RecursionError):
+    except ValueError, RecursionError:
         pass
     return None

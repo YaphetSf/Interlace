@@ -150,7 +150,9 @@ def home(monkeypatch, tmp_path):
         (tmp_path / name).write_bytes(name.encode())
         films[name] = {"path": str(tmp_path / name), "media": SDR}
     films["Unprobed.mkv"]["media"] = None
-    films["Arriving.mkv"]["download"] = 0.4
+    # aria2 has only named it.
+    films["Arriving.mkv"]["download"] = 0.0
+    (tmp_path / "Arriving.mkv").unlink()
     made: list[str] = []
     home = {"films": films, "made": made, "watching": False, "scan": lambda: [{"files": list(films.values())}]}
 
@@ -181,6 +183,7 @@ async def test_every_film_gets_a_strip_once(running, tmp_path):
     assert running["made"] == ["One.mkv", "Two.mkv", "Broken.mkv"]
     assert frames.strip(tmp_path / "One.mkv").read_bytes() == b"strip" and events.revision == before + 2
     assert not frames.strip(tmp_path / "Broken.mkv").exists()
+    (tmp_path / "Arriving.mkv").write_bytes(b"whole")
     del running["films"]["Arriving.mkv"]["download"]
     events.changed("catalog")
     await until(lambda: running["made"][3:] == ["Arriving.mkv"])

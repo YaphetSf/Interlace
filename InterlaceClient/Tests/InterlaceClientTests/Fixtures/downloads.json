@@ -3,12 +3,16 @@
     "gid":"0123456789abcdef","name":"The.Office.US.S02.1080p.BluRay.x265-RARBG",
     "titleId":"The.Office.US.S02.1080p.BluRay.x265-RARBG","title":"The Office","season":2,"status":"downloading",
     "total":8589934592,"completed":4294967296,"progress":50.0,
-    "speed":1048576,"left":4096,"is_torrent":true,"error":null
+    "speed":1048576,"left":4096,"is_torrent":true,"error":null,
+    "files":[
+      {"path":"/downloads/The.Office.US.S02.1080p.BluRay.x265-RARBG/The.Office.US.S02E01.1080p.BluRay.x265-RARBG.mkv","size":734003200,"share":1},
+      {"path":"/downloads/The.Office.US.S02.1080p.BluRay.x265-RARBG/The.Office.US.S02E02.1080p.BluRay.x265-RARBG.mkv","size":735051776,"share":0.4}
+    ]
   },
   {
     "gid":"fedcba9876543210","name":"https://example.test/film.mkv",
     "titleId":null,"title":"https://example.test/film.mkv","season":null,"status":"failed",
-    "total":0,"completed":0,"progress":0,"speed":0,"left":null,"is_torrent":false,
+    "total":0,"completed":0,"progress":0,"speed":0,"left":null,"files":[],"is_torrent":false,
     "error":"There is nothing behind that link"
   }
 ]

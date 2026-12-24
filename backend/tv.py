@@ -12,7 +12,7 @@ import logging
 import math
 import uuid
 from collections.abc import AsyncIterator, Callable, Coroutine, Iterator, Sequence
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from pathlib import Path
 from time import monotonic
 from urllib.parse import urlsplit
@@ -23,6 +23,7 @@ import bookmarks
 import events
 import library
 import playlist
+import subtitles
 import tv_subtitles
 from kodi_client import VIDEO, Kodi, KodiAway, KodiRefused, as_seconds, as_time
 from stream_relay import Relay
@@ -389,6 +390,24 @@ class TV:
                     await self._show(None)
             on.gone[subtitle.path] = number if subtitle.listed else None
             on.subtitles.remove(subtitle)
+
+    async def added(self, video: Path, subtitle: Path) -> None:
+        """Shows the Chinese subtitle just made for a video if that is on, unless somebody watching has chosen another
+        one or none."""
+        async with self._command():
+            on = self._on
+            # What has yet to begin gets it then.
+            if on is None or on.file != str(video) or not self._moving:
+                return
+            # One of a name that was deleted is under its number again.
+            on.gone.pop(str(subtitle), None)
+            with _logged():
+                await self._read_again()
+                choice = await self._choice()
+                shown = tv_subtitles.counterpart(choice, on.subtitles) if choice and choice["kind"] != "off" else None
+                if shown and shown.path == str(subtitle):
+                    # Kodi has to load it even if it lists one of that name, which is the one that was deleted.
+                    await self._show(replace(shown, listed=False))
 
     async def watch(self, people: Sequence[str]) -> None:
         """Who is watching from now on. They can come in halfway through a file that nobody was."""
@@ -769,15 +788,23 @@ class TV:
             else:
                 await self._clear()
 
+    async def _read_again(self) -> None:
+        """Takes the file and what follows it from the catalog when that has changed: one more may have arrived, or one
+        be gone, and so with its subtitles."""
+        on = self._on
+        if self._revision != events.revision and library.title_of(on.file):
+            self._revision = events.revision
+            self._playlist = await run_in_threadpool(playlist.of, Path(on.file))
+        on.subtitles = tv_subtitles.offered(on.listed, self._playlist and self._playlist.file, on.gone)
+
     async def _line_up(self) -> None:
         """Has Kodi's queue hold what follows this file, and nothing else."""
         sitting, on = self._sitting, self._on
-        if sitting is None or self._awaited:
+        if on is None or self._awaited:
             return
-        if self._revision != events.revision:
-            # One more may have arrived, or one be gone.
-            self._revision = events.revision
-            self._playlist = await run_in_threadpool(playlist.of, Path(on.file))
+        await self._read_again()
+        if sitting is None:
+            return
         wanted = self._playlist.after if self._playlist and not sitting.last else []
         queue = await self._kodi.call("Playlist.GetItems", playlistid=VIDEO, properties=["file"])
         files = [item["file"] for item in queue.get("items", [])]
@@ -790,20 +817,20 @@ class TV:
             await self._kodi.look_for(*wanted)
             await self._kodi.call("Playlist.Add", playlistid=VIDEO, item=[{"file": path} for path in wanted])
 
+    async def _choice(self) -> dict | None:
+        """The subtitle the people watching chose in this file or, before it, in another of its title, else its Chinese
+        one."""
+        if self._playlist is None:
+            return None
+        people = self._sitting.people if self._sitting else []
+        return await run_in_threadpool(subtitles.choice, people, Path(self._on.file))
+
     async def _show_choice(self) -> None:
-        """Shows the subtitle the people watching chose in this file or, before it, in another of its title. Always, for
-        what Kodi shows of its own accord it does not say for a second."""
-        if self._sitting is None:
-            return
-        on = self._on
-        for person in self._sitting.people:
-            if choice := (await run_in_threadpool(bookmarks.subtitle_choice, person, Path(on.file)))["subtitle"]:
-                break
-        else:
-            return
-        if choice["kind"] == "off":
+        """Shows it whatever Kodi shows of its own accord, which it does not say for a second."""
+        choice = await self._choice()
+        if choice and choice["kind"] == "off":
             await self._show(None)
-        elif subtitle := tv_subtitles.counterpart(choice, on.subtitles):
+        elif choice and (subtitle := tv_subtitles.counterpart(choice, self._on.subtitles)):
             await self._show(subtitle)
 
     # ---------- the sitting ----------
