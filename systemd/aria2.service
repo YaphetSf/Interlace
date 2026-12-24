@@ -12,7 +12,7 @@ StandardError=null
 NoNewPrivileges=yes
 PrivateTmp=yes
 MemoryMax=1G
-RestrictAddressFamilies=AF_INET AF_INET6
+RestrictAddressFamilies=AF_INET AF_INET6 AF_NETLINK
 
 [Install]
 WantedBy=default.target

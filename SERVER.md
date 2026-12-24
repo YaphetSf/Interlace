@@ -26,6 +26,10 @@ Interlace 既是这个项目，也是跑这个项目的那台机器（主机名 
 
 aria2 的配置是 `~/.aria2/aria2.conf`。`bt-save-metadata=true` 和 `bt-load-saved-metadata=true` 让它把磁力链接查到的种子存进下载目录，重启后直接读回来。没有这两行，aria2 重启后要重新去查，查到之前那个下载没有名字也没有文件，片子会先从片库里消失。
 
+`aria2.service` 的 `RestrictAddressFamilies` 里要有 `AF_NETLINK`，aria2 解析域名要用它。
+- 起因：2026-12-24 之前没有这一项，aria2 一个域名都解析不了（日志里是 `Name resolution for … failed:No address returned`）。磁力链接问不到 tracker，只能靠 DHT 碰，几分钟都没有名字；普通网址的下载直接失败。加上以后，磁力链接 2 秒就有名字。
+- aria2 平时不记日志。要看它在做什么，用 RPC 的 `aria2.changeGlobalOption` 设 `log`（写到 `~/.aria2/` 下，它看不到 `/tmp`）和 `log-level=debug`，看完把 `log` 设回空的。
+
 ### 谁能访问
 
 后端监听所有网卡，家里 LAN 可直接访问，也接受主机名。除 Kodi 回环 relay 外，每个 API（包括 `/api/health`）都要求 `Authorization: Bearer <key>`；有效设备密钥即可访问，不再检查来源网络、Host 或 `X-Incandenza`。缺少、未知或已撤销的密钥统一返回 401 和 `{"detail": "device key required"}`；认识的密钥既不是 admin、`services` 里也没有 `media` 时，返回 403 和 `{"detail": "service not granted"}`。
