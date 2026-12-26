@@ -23,6 +23,7 @@ import Testing
     try await client.setPeople(["ding"])
     try await client.setPaused(true)
     try await client.stopAfterThis(true)
+    try await client.setTempo(1.25)
     try await client.stop()
     try await client.seek(percentage: 42.5)
     try await client.skip(seconds: -30)
@@ -96,6 +97,7 @@ import Testing
         .init(method: .post, path: "/api/player/people", json: #"{"people":["ding"]}"#),
         .init(method: .post, path: "/api/player/paused", json: #"{"paused":true}"#),
         .init(method: .post, path: "/api/player/last", json: #"{"last":true}"#),
+        .init(method: .post, path: "/api/player/tempo", json: #"{"tempo":1.25}"#),
         .init(method: .post, path: "/api/player/stop"),
         .init(method: .post, path: "/api/player/seek", json: #"{"percentage":42.5}"#),
         .init(method: .post, path: "/api/player/skip", json: #"{"seconds":-30}"#),

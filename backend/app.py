@@ -37,7 +37,7 @@ from library import SUBTITLE_SUFFIXES as _SUBTITLE_SUFFIXES
 from library import VIDEO_EXT
 from stream_relay import StreamRelayError, relays
 from stream_resolver import StreamResolutionError
-from tv import TV, NotNow
+from tv import FASTEST, SLOWEST, TV, NotNow
 
 logging.basicConfig(level=logging.INFO, format="%(asctime)s [%(levelname)s] %(name)s: %(message)s")
 # It would write a line for every look at aria2.
@@ -250,6 +250,10 @@ class TitleIn(BaseModel):
 
 class PausedIn(BaseModel):
     paused: bool
+
+
+class TempoIn(BaseModel):
+    tempo: float = Field(ge=SLOWEST, le=FASTEST)
 
 
 class LastIn(BaseModel):
@@ -715,6 +719,12 @@ async def player_last(body: LastIn):
 @api.post("/api/player/paused")
 async def paused(body: PausedIn):
     await tv.pause(body.paused)
+    return {"ok": True}
+
+
+@api.post("/api/player/tempo")
+async def tempo(body: TempoIn):
+    await tv.run_at(body.tempo)
     return {"ok": True}
 
 

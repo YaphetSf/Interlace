@@ -43,7 +43,19 @@ ANSWER = 28
 GAP = 3
 # How many seconds from its place a file counts as there.
 NEAR = 2
+# Seconds the sound takes to begin again, those of a file that run at the ordinary speed before the next one opens, and
+# those before them for which another speed is not worth it any more.
+SOUND = 1.2
+END = 2
+SHORT = 5
 
+# Kodi changes the speed only while it syncs playback to the display, and then stretches the sound of what it opens. The
+# clock of a film that is opened like that is the display's. So this is off when a film begins, which leaves it Kodi's
+# own clock, is on while one runs faster or slower, and only the sound is opened again.
+_STRETCHES = "videoplayer.usedisplayasclock"
+
+# As slow and as fast as Kodi plays with sound.
+SLOWEST, FASTEST = 0.8, 1.5
 _STREAMS = ["audiostreams", "currentaudiostream", "videostreams", "currentvideostream"]
 _PROPERTIES = ["time", "totaltime", "speed", "position", "subtitles", "currentsubtitle", "subtitleenabled", *_STREAMS]
 
@@ -134,6 +146,9 @@ class TV:
         self._target: float | None = None
         # Until when Kodi may name the subtitle before the one it was told to show.
         self._settled = 0.0
+        # How fast it was asked to run, also after this file, and whether Kodi's setting for that is on.
+        self._tempo = 1.0
+        self._stretches = False
         self._web: _Web | None = None
         # The relay that is on, and those before it until it is: Kodi may still open one of them on its way, and ends
         # when it finds it gone.
@@ -144,7 +159,8 @@ class TV:
         self._sitting: _Sitting | None = None
         self._saved: tuple | None = None
         # What is to be done at which time, whatever Kodi says until then: "look", "reach" for the place a file has to
-        # get to, "gone" when nothing is on, "over" when the sitting is.
+        # get to, "sound" when it can be stretched and "pace" when that has to end, "gone" when nothing is on, "over"
+        # when the sitting is.
         self._due: dict[str, float] = {}
         # What the phones were last told, and when.
         self._told: tuple[dict, float] = ({}, 0)
@@ -198,6 +214,7 @@ class TV:
             "totaltime": round(on.total, 3),
             "percentage": round(position / on.total * 100, 3) if on.total else 0,
             "speed": on.speed,
+            "tempo": self._tempo,
             **on.streams,
             "subtitles": [subtitle.shown for subtitle in on.subtitles],
             "currentsubtitle": shown,
@@ -259,6 +276,8 @@ class TV:
             # Kodi's queue begins with it, and gets the rest once it plays: a file that doesn't open is not to be
             # followed by the next.
             await self._kodi.look_for(str(video))
+            await self._stretch(False)
+            self._tempo = 1.0
             await self._kodi.call("Player.Open", item={"file": str(video)}, options={"resume": as_time(position)})
             self._sitting = _Sitting(list(people), library.title_of(str(video)), str(video))
             self._playlist, self._revision = following, events.revision
@@ -293,6 +312,7 @@ class TV:
     async def _open(self, web: _Web) -> None:
         async with self._command():
             await self._save(at_rest=True)
+            await self._stretch(False)
             # Through the queue, since Kodi takes an address it is sent alone for music.
             await self._kodi.call("Playlist.Clear", playlistid=VIDEO)
             await self._kodi.call("Playlist.Add", playlistid=VIDEO, item={"file": web.address})
@@ -303,6 +323,8 @@ class TV:
             film = _Film(web.address, web.video.title, web.relay.start if web.relay else 0, web.video.duration)
             if jumps:
                 film.speed = self._on.speed
+            else:
+                self._tempo = 1.0
             self._expect(film, web, jumps and self._known)
 
     async def _start(self, opening: Coroutine):
@@ -447,6 +469,56 @@ class TV:
             await self._kodi.call("Player.PlayPause", playerid=on.player, play=not paused)
             await self._look()
 
+    async def run_at(self, tempo: float) -> None:
+        """Runs what is on faster or slower, and what follows it by itself."""
+        async with self._command():
+            if not self._need().total:
+                raise NotNow("This video can't change its speed")
+            # Kodi counts in hundredths.
+            self._tempo = round(tempo, 2)
+            await self._keep_pace()
+
+    async def _keep_pace(self) -> None:
+        """Brings Kodi to the speed that was asked for. It forgets it with every file, and when the sound is opened
+        again, and takes none while it is paused."""
+        on = self._on
+        if on is None or self._awaited or not self._moving:
+            if on is None:
+                await self._stretch(False)
+            return
+        # Paused, or somebody at the TV winds it on or back.
+        if not SLOWEST <= on.speed <= FASTEST:
+            return
+        left = on.total - self._clock() - END
+        tempo = self._tempo if left > (0 if self._stretches else SHORT) else 1.0
+        if on.speed != tempo:
+            if not self._stretches:
+                await self._stretch(True)
+                if "index" in (sound := on.streams["currentaudiostream"]):
+                    await self._kodi.call("Player.SetAudioStream", playerid=on.player, stream=sound["index"])
+                self._due["sound"] = monotonic() + SOUND
+                return
+            if self._due.get("sound", 0) > monotonic():
+                return
+            try:
+                await self._kodi.call("Player.SetTempo", playerid=on.player, tempo=float(tempo))
+            except KodiRefused:
+                # The sound is not there yet.
+                self._due["sound"] = monotonic() + RETRY
+                return
+            await self._look()
+        if tempo != 1:
+            self._due["pace"] = monotonic() + left / tempo
+        else:
+            await self._stretch(False)
+
+    async def _stretch(self, on: bool) -> None:
+        for name in ("sound", "pace"):
+            self._due.pop(name, None)
+        if self._stretches != on:
+            await self._kodi.call("Settings.SetSettingValue", setting=_STRETCHES, value=on)
+            self._stretches = on
+
     async def seek(self, percentage: float) -> None:
         on = self._need()
         if not on.total:
@@ -563,6 +635,8 @@ class TV:
                 with _logged():
                     await (self._hear(*heard) if heard else self._do_due())
                 with _logged():
+                    await self._keep_pace()
+                with _logged():
                     self._tell()
 
     async def _hear(self, name: str, data: dict) -> None:
@@ -630,6 +704,7 @@ class TV:
         """Goes on from before the connection, or this service, broke off."""
         application = await self._kodi.call("Application.GetProperties", properties=["volume", "muted"])
         self._volume, self._muted = application["volume"], application["muted"]
+        self._stretches = (await self._kodi.call("Settings.GetSettingValue", setting=_STRETCHES))["value"]
         if kept := await run_in_threadpool(bookmarks.kept_sitting):
             self._sitting = _Sitting(
                 json.loads(kept["people"]), kept["title_id"], kept["file"], kept["sitting"], bool(kept["last"])
@@ -638,6 +713,8 @@ class TV:
         self._moving = True
         try:
             if await self._look():
+                if SLOWEST <= self._on.speed <= FASTEST:
+                    self._tempo = self._on.speed
                 await self._line_up()
         finally:
             self._found = True
@@ -649,6 +726,7 @@ class TV:
         await self._clear()
         self._due.clear()
         self._sitting = self._volume = self._muted = None
+        self._stretches = False
 
     async def _look(self, again: bool = False, moves: bool = False) -> bool:
         """Asks Kodi what is on; false while that is nothing, or not yet what it was sent. `again` is for a file
@@ -688,6 +766,8 @@ class TV:
         try:
             item = await self._kodi.call("Player.GetItem", playerid=player, properties=["title", "file"])
             properties = await self._kodi.call("Player.GetProperties", playerid=player, properties=_PROPERTIES)
+            # Of a speed between two whole ones only the skin is told.
+            labels = await self._kodi.call("XBMC.GetInfoLabels", labels=["Player.PlaySpeed"])
         except KodiRefused:
             return None  # gone since the first question
         item = item["item"]
@@ -705,7 +785,7 @@ class TV:
             time=as_seconds(properties["time"]) + self._offset(file),
             # The length Kodi has for a relay is what is left from its beginning.
             total=web.video.duration if web and self._relay else as_seconds(properties["totaltime"]),
-            speed=properties["speed"],
+            speed=float(labels["Player.PlaySpeed"] or 1) if properties["speed"] == 1 else properties["speed"],
             player=player,
             position=properties["position"],
             streams={name: properties[name] for name in _STREAMS},
@@ -733,6 +813,7 @@ class TV:
             self._web = None
             await self._let_go()
         if not theirs:
+            self._tempo = 1.0
             await self._end()
             return
         self._due.pop("over", None)

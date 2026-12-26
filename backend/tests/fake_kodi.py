@@ -15,6 +15,8 @@ It announces what it does back to back with its answers and without separators. 
 - It lists a file's folder when it opens the file, and any folder it is to find music in. What came into one after that it
   takes for missing. A subtitle like that is in its list all the same, and it shows none.
 - A subtitle file that is deleted stays in its list, and one it is given again keeps its number there.
+- Another speed it takes only while it syncs playback to the display and does not pause, and not for a moment after its
+  sound was opened again, which puts it back to 1. So does the next file.
 """
 
 import asyncio
@@ -71,6 +73,10 @@ class FakeKodi:
         self._waiting: list[str] = []
         self._place = 0.0
         self.speed = 0
+        # How fast it runs when it runs, whether it may be told to, and how often it refuses to after its sound was opened.
+        self.tempo = 1.0
+        self.syncs = False
+        self.settling = 0
         # The subtitle on the screen, the one it says is there, and the last one of each file.
         self.shown: int | None = None
         self.named: int | None = None
@@ -121,7 +127,7 @@ class FakeKodi:
             writer.write(json.dumps(message, separators=(",", ":")).encode())
 
     def _answer(self, method: str, params: dict):
-        if not method.startswith(("Player.Get", "Playlist.Get", "Application.Get", "JSONRPC.")):
+        if not method.startswith(("Player.Get", "Playlist.Get", "Application.Get", "Settings.Get", "XBMC.Get", "JSONRPC.")):
             self.calls.append((method, params))
         if self.refuse.get(method, 0):
             self.refuse[method] -= 1
@@ -188,6 +194,7 @@ class FakeKodi:
         if not self.slow or self.file is None:
             self.time = at
         self.position, self.file, self.speed, self._place = position, self.queue[position], 1, at
+        self.tempo = 1.0
         self.shown = self.remembered.get(self.file)
         self._list(Path(self.file).parent)
         self.played.add(self.file)
@@ -298,6 +305,37 @@ class FakeKodi:
             name = "Player.OnResume" if play else "Player.OnPause"
             self._announce(name, player={"playerid": self.player, "speed": self.speed})
         return {"speed": self.speed}
+
+    def _Player_SetTempo(self, playerid, tempo):
+        self._need(playerid)
+        # It takes a whole number for no number at all.
+        if not isinstance(tempo, float):
+            raise _Error(_INVALID)
+        if self.settling or not self.syncs or not self.speed or not self._length():
+            self.settling = max(self.settling - 1, 0)
+            raise _Error(_FAILED)
+        if 0.75 < tempo < 1.55:
+            self.tempo = tempo
+        self._announce("Player.OnSpeedChanged", player={"playerid": self.player, "speed": 1})
+        return {"tempo": self.tempo}
+
+    def _Player_SetAudioStream(self, playerid, stream):
+        self._need(playerid)
+        self.tempo, self.settling = 1.0, 1
+        self._announce("Player.OnAVChange", player={"playerid": self.player, "speed": self.speed})
+        return "OK"
+
+    def _Settings_GetSettingValue(self, setting):
+        return {"value": self.syncs}
+
+    def _Settings_SetSettingValue(self, setting, value):
+        self.syncs = value
+        if not value:
+            self.tempo = 1.0
+        return True
+
+    def _XBMC_GetInfoLabels(self, labels):
+        return {"Player.PlaySpeed": f"{self.speed * self.tempo:.2f}" if self.file else ""}
 
     def _Player_Seek(self, playerid, value):
         self._need(playerid)

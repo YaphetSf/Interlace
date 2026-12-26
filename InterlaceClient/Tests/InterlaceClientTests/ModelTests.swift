@@ -250,7 +250,7 @@ func catalogMediaDecodesHDRAndStreamMetadata(rawValue: String, hdr: HDRFormat) t
     #expect(player.active && !player.away && player.playerID == 1)
     #expect(player.title == "Episode.mkv" && player.file == "/downloads/Series/Episode.mkv")
     #expect(player.source == .file && player.quality == nil)
-    #expect(player.percentage == 25.5 && player.time == 122.4 && player.totalTime == 480 && player.speed == 1)
+    #expect(player.percentage == 25.5 && player.time == 122.4 && player.totalTime == 480 && player.speed == 1.25 && player.tempo == 1.25)
     #expect(player.volume == 65 && player.muted == false && player.people == ["ding", "sienna"])
     #expect(player.currentAudioIndex == 0 && player.currentAudioStream?.channels == 2)
     #expect(player.currentAudioStream?.language == "eng" && player.currentAudioStream?.codec == "aac")

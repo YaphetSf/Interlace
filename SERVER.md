@@ -74,6 +74,7 @@ Kodi 获取的 `GET` / `HEAD /api/stream/relay/{token}` 不需要设备密钥，
   - 这块网卡的 IPv6 地址每周都会被撤掉再加回，临时地址每天轮换；avahi 现在不跟踪它们。
   - 再出现时：`journalctl -u avahi-daemon | grep "Host name"` 看当前名字，`sudo systemctl restart avahi-daemon` 恢复。
 - **Kodi 本体**：Ubuntu 的 `kodi` 包（21.3），跟系统一起更新。后端用一条到 127.0.0.1:9090 的连接发命令，也从它听 Kodi 播报的事件。这个端口由 Kodi 的设置打开：Settings > Services > Control > Allow remote control from applications on this system（`services.esenabled`）；对其它机器开放的那一项（`services.esallinterfaces`）保持关。后端不用 Kodi 的 Web 服务器。
+  - 倍速：Kodi 只在“将播放同步到显示”（`videoplayer.usedisplayasclock`）打开时才肯变速。这一项由后端管，只在变速时打开，不要手动开着：开着时打开的片子会改用显示器的时钟。
 
 ## 电视没画面时的排查顺序
 

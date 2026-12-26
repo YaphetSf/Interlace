@@ -266,6 +266,12 @@ public struct InterlaceClient: Sendable {
         try await send(json("/api/player/last", body: LastRequest(last: last)))
     }
 
+    /// Runs what is on faster or slower, 0.8 to 1.5, and what follows it by itself.
+    @discardableResult
+    public func setTempo(_ tempo: Double) async throws -> OperationResponse {
+        try await send(json("/api/player/tempo", body: TempoRequest(tempo: tempo)))
+    }
+
     /// Stops what is on, and what is on its way there.
     @discardableResult
     public func stop() async throws -> OperationResponse {
@@ -377,6 +383,7 @@ private struct SubtitleChoiceRequest: Encodable { let path: String; let subtitle
 private struct StreamRequest: Encodable { let url: String; let quality: StreamQuality }
 private struct PausedRequest: Encodable { let paused: Bool }
 private struct LastRequest: Encodable { let last: Bool }
+private struct TempoRequest: Encodable { let tempo: Double }
 private struct SeekRequest: Encodable { let percentage: Double }
 private struct SkipRequest: Encodable { let seconds: Int }
 private struct VolumeRequest: Encodable { let level: Int }

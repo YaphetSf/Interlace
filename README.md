@@ -603,7 +603,8 @@ shown with its [Chinese subtitle](#chinese-subtitles), also with one that is mad
 | `file`, `source` | the path or address, and `file` or `web` |
 | `title`, `quality` | a web video's own title, a file's name; a web video's height as `1080p`, null when it is not known |
 | `time`, `totaltime` | in seconds, to the millisecond; `totaltime` is 0 when there is no end. After a jump `time` is at once where it goes |
-| `speed` | 0 while it is paused |
+| `speed` | how fast it runs now, 0 while it is paused |
+| `tempo` | how fast it was asked to run, 1 for what is newly started. Kodi gets there within two seconds, and runs the last two seconds of a file at 1 |
 | `people` | whose bookmarks move with it |
 | `last` | whether the TV stops after this file |
 | `next` | the file that follows by itself, `{"path", "title", "season", "episode", "episodeTitle"}`, or null |
@@ -611,6 +612,8 @@ shown with its [Chinese subtitle](#chinese-subtitles), also with one that is mad
 | `subtitles` | those Kodi has, then the files in the catalog it has not loaded, `[{"index", "language", "name"}]`; one that is deleted meanwhile is no longer there, so `index` can have gaps. The `name` of one that was made here is its `by`, `Fansub` without that, and `Bilingual` when the Chinese in it is the film's own. `subtitleenabled` tells whether `currentsubtitle` is shown |
 
 - `POST /api/player/paused` — `{"paused"}`
+- `POST /api/player/tempo` — `{"tempo"}`, 0.8 to 1.5, also for the files that follow by themselves; the voices keep their
+  pitch. Kodi has no sound outside of that
 - `POST /api/player/stop` — takes off what is on, and calls off what is on its way
 - `POST /api/player/last` — `{"last"}`; whether the TV stops after this file
 - `POST /api/player/people` — `{"people"}`; who is watching from now on, also of a library video that was picked at the TV

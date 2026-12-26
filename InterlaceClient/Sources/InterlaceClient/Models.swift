@@ -413,7 +413,10 @@ public struct PlayerState: Codable, Equatable, Sendable {
     public let percentage: Double
     public let time: Double
     public let totalTime: Double
+    /// How fast it runs now, 0 while it is paused.
     public let speed: Double
+    /// How fast it was asked to run.
+    public let tempo: Double
     public let volume: Int?
     public let muted: Bool?
     public let audioStreams: [MediaStream]
@@ -447,7 +450,7 @@ public struct PlayerState: Codable, Equatable, Sendable {
     public var currentSubtitleIndex: Int? { currentSubtitle?.index }
 
     enum CodingKeys: String, CodingKey {
-        case active, away, title, file, percentage, time, speed, volume, muted, subtitles, people, last, next, source, quality
+        case active, away, title, file, percentage, time, speed, tempo, volume, muted, subtitles, people, last, next, source, quality
         case playerID = "playerid"
         case totalTime = "totaltime"
         case audioStreams = "audiostreams"
@@ -469,6 +472,7 @@ public struct PlayerState: Codable, Equatable, Sendable {
         time = try values.decodeIfPresent(Double.self, forKey: .time) ?? 0
         totalTime = try values.decodeIfPresent(Double.self, forKey: .totalTime) ?? 0
         speed = try values.decodeIfPresent(Double.self, forKey: .speed) ?? 0
+        tempo = try values.decodeIfPresent(Double.self, forKey: .tempo) ?? 1
         volume = try values.decodeIfPresent(Int.self, forKey: .volume)
         muted = try values.decodeIfPresent(Bool.self, forKey: .muted)
         audioStreams = try values.decodeIfPresent([MediaStream].self, forKey: .audioStreams) ?? []

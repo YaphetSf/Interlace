@@ -1,7 +1,7 @@
 {
   "active":true,"away":false,"playerid":1,"title":"Episode.mkv","file":"/downloads/Series/Episode.mkv",
   "source":"file","quality":null,
-  "percentage":25.5,"time":122.4,"totaltime":480,"speed":1,"volume":65,"muted":false,
+  "percentage":25.5,"time":122.4,"totaltime":480,"speed":1.25,"tempo":1.25,"volume":65,"muted":false,
   "audiostreams":[{"index":0,"name":"English","language":"eng","codec":"aac","channels":2}],
   "currentaudiostream":{"index":0,"name":"English","language":"eng","codec":"aac","channels":2},
   "videostreams":[{"index":0,"name":"","language":"","codec":"hevc","width":1920,"height":1080}],

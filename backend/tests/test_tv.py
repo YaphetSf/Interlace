@@ -53,7 +53,7 @@ def home(monkeypatch, tmp_path, device_registry):
 async def kodi(monkeypatch, home):
     monkeypatch.setattr(kodi_client, "AGAIN", 0.02)
     monkeypatch.setattr(kodi_client, "ANSWER", 0.3)
-    for name, seconds in {"LOOK": 0.05, "RETRY": 0.02, "WAIT": 0.5, "GAP": 0.2, "ANSWER": 2}.items():
+    for name, seconds in {"LOOK": 0.05, "RETRY": 0.02, "WAIT": 0.5, "GAP": 0.2, "ANSWER": 2, "SOUND": 0.05}.items():
         monkeypatch.setattr(following, name, seconds)
     kodi = FakeKodi()
     kodi.films = {str(path): 100 for path in home.root.rglob("*.mkv")}
@@ -509,6 +509,80 @@ async def test_sound_and_timing(home, kodi, tv):
     await tv.play(BOTH, home.film)
     await tv.delay("audiodelayplus", 3)
     assert asked(kodi, "Input.ExecuteAction") == [{"action": "audiodelayplus"}] * 3
+
+
+async def test_it_runs_faster_and_so_does_what_follows(home, kodi, tv):
+    await tv.play(BOTH, home.first)
+    assert (tv.state()["tempo"], kodi.syncs) == (1, False)
+    await tv.run_at(1.5)
+    # The phones have it at once. Kodi takes it when the sound is there again.
+    assert tv.state()["tempo"] == 1.5
+    await until(lambda: tv.state()["speed"] == 1.5)
+    assert (kodi.tempo, kodi.syncs) == (1.5, True)
+    assert asked(kodi, "Player.SetAudioStream") == [{"playerid": 1, "stream": 0}]
+    # From one speed to another the sound goes on.
+    await tv.run_at(1.25)
+    await until(lambda: tv.state()["speed"] == 1.25)
+    assert len(asked(kodi, "Player.SetAudioStream")) == 1
+    # A file ends at the ordinary speed, so that the next one is opened on Kodi's own clock.
+    kodi.time = 99
+    await until(lambda: not kodi.syncs)
+    assert (kodi.tempo, tv.state()["tempo"]) == (1, 1.25)
+    # Kodi's clock may lag behind what was reckoned.
+    kodi.time = 97
+    await asyncio.sleep(0.2)
+    assert not kodi.syncs
+    kodi.end()
+    assert kodi.file == str(home.second)
+    await until(lambda: tv.state()["speed"] == 1.25 and tv.state()["file"] == str(home.second))
+    assert kodi.tempo == 1.25
+    # And back, which leaves Kodi as it was.
+    await tv.run_at(1)
+    await until(lambda: tv.state()["speed"] == 1)
+    assert (kodi.tempo, kodi.syncs) == (1, False)
+
+
+async def test_a_pause_keeps_the_speed_and_a_new_start_does_not(home, kodi, tv):
+    await tv.play(BOTH, home.film)
+    await tv.run_at(1.5)
+    await until(lambda: kodi.tempo == 1.5)
+    await tv.pause(True)
+    assert (tv.state()["speed"], tv.state()["tempo"]) == (0, 1.5)
+    await tv.run_at(0.8)
+    assert kodi.tempo == 1.5
+    await tv.pause(False)
+    await until(lambda: tv.state()["speed"] == 0.8)
+    await tv.play(BOTH, home.first)
+    assert (tv.state()["tempo"], kodi.tempo, kodi.syncs) == (1, 1, False)
+
+
+async def test_another_sound_track_runs_as_fast(home, kodi, tv):
+    await tv.play(BOTH, home.film)
+    await tv.run_at(1.5)
+    await until(lambda: kodi.tempo == 1.5)
+    await tv.audio(0)
+    await until(lambda: kodi.tempo == 1.5 and tv.state()["speed"] == 1.5)
+
+
+async def test_a_restart_finds_the_speed_and_a_stop_lets_go_of_it(home, kodi):
+    async with following_kodi() as tv:
+        await until(lambda: tv.state()["volume"] is not None)
+        await tv.play(BOTH, home.film)
+        await tv.run_at(1.5)
+        await until(lambda: kodi.tempo == 1.5)
+    async with following_kodi() as tv:
+        await until(lambda: tv.state()["active"])
+        assert (tv.state()["tempo"], tv.state()["speed"]) == (1.5, 1.5)
+        await tv.stop()
+        await until(lambda: not kodi.syncs)
+
+
+async def test_what_has_no_end_has_no_speed(home, kodi, tv):
+    kodi.films[str(home.film)] = 0
+    kodi.put_on(str(home.film))
+    await until(lambda: tv.state()["active"])
+    with pytest.raises(NotNow):
+        await tv.run_at(1.5)
 
 
 async def test_stop_ends_the_sitting(home, kodi, tv):
